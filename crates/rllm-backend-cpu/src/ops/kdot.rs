@@ -56,7 +56,7 @@ pub fn quantize_q8_k(x: &[f32]) -> Q8KActivations {
         }
         let iscale = -127.0 / max;
         for (o, &v) in out.iter_mut().zip(block) {
-            *o = ((iscale * v).round_ties_even() as i32).min(127) as i8;
+            *o = (round_ties_even_small(iscale * v) as i32).min(127) as i8;
         }
         for (s, q) in sums.iter_mut().zip(out.chunks_exact(16)) {
             *s = q.iter().map(|&v| v as i16).sum();
@@ -64,6 +64,16 @@ pub fn quantize_q8_k(x: &[f32]) -> Q8KActivations {
         d.push(1.0 / iscale);
     }
     Q8KActivations { d, qs, bsums }
+}
+
+/// `x.round_ties_even()` for `|x| < 2^22`: adding and subtracting 1.5·2^23 rounds to
+/// the nearest integer, ties to even, in the default rounding mode. Unlike
+/// `round_ties_even` it needs no `rintf` call on x86_64 without SSE4.1 (1.6% of a decode
+/// profile).
+#[inline]
+fn round_ties_even_small(x: f32) -> f32 {
+    const MAGIC: f32 = 12_582_912.0;
+    (x + MAGIC) - MAGIC
 }
 
 #[inline]
@@ -503,6 +513,17 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_rounding_matches_round_ties_even() {
+        for i in -200_000..=200_000 {
+            let x = i as f32 / 1000.0;
+            assert_eq!(round_ties_even_small(x), x.round_ties_even(), "{x}");
+        }
+        for x in [0.5f32, 1.5, 2.5, -0.5, -1.5, -2.5, 126.5, -126.5, 127.0, -127.0] {
+            assert_eq!(round_ties_even_small(x), x.round_ties_even(), "{x}");
+        }
+    }
     use crate::ops::quant::{dequantize_q4_k, dequantize_q6_k};
 
     fn data(n: usize, seed: usize) -> Vec<f32> {

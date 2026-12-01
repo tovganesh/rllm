@@ -659,25 +659,26 @@ pub unsafe fn tile_q4_kx8<const R: usize>(
         let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
         let dmw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
         let mut isum = [_mm256_setzero_si256(); R];
-        for sb in 0..8 {
-            // Sub-block 2j (low nibbles of chunks 8j..8j + 8) or 2j + 1 (high nibbles).
-            let (j, high) = (sb / 2, sb % 2 == 1);
-            let mut p16 = [_mm256_setzero_si256(); R];
+        // Sub-blocks 2j (low nibbles of chunks 8j..8j + 8) and 2j + 1 (high nibbles),
+        // from one load per chunk.
+        for j in 0..4 {
+            let mut lo16 = [_mm256_setzero_si256(); R];
+            let mut hi16 = [_mm256_setzero_si256(); R];
             for t in 0..8 {
                 let w = _mm256_loadu_si256(blk.add(160 + 32 * (8 * j + t)) as *const __m256i);
-                let v = if high {
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4)
-                } else {
-                    _mm256_and_si256(w, m4)
-                };
+                let lo = _mm256_and_si256(w, m4);
+                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
                 for r in 0..R {
-                    let y = bcast4(a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 32 * sb + 4 * t));
-                    p16[r] = _mm256_add_epi16(p16[r], _mm256_maddubs_epi16(v, y));
+                    let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 64 * j + 4 * t);
+                    lo16[r] = _mm256_add_epi16(lo16[r], _mm256_maddubs_epi16(lo, bcast4(ap)));
+                    hi16[r] = _mm256_add_epi16(hi16[r], _mm256_maddubs_epi16(hi, bcast4(ap.add(32))));
                 }
             }
-            let sc = row_pairs_u8(blk.add(32 + 8 * sb));
+            let sc_lo = row_pairs_u8(blk.add(32 + 16 * j));
+            let sc_hi = row_pairs_u8(blk.add(40 + 16 * j));
             for r in 0..R {
-                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p16[r], sc));
+                let s = _mm256_add_epi32(_mm256_madd_epi16(lo16[r], sc_lo), _mm256_madd_epi16(hi16[r], sc_hi));
+                isum[r] = _mm256_add_epi32(isum[r], s);
             }
         }
         // Σ_sb min[sb][row] · (sum of the sub-block's activations), two sub-blocks per madd.
@@ -733,11 +734,12 @@ pub unsafe fn tile_q6_kx8<const R: usize>(
             for q in 0..2 {
                 // Values 16q..16q + 16 of each 32-value group: chunks t = 4q..4q + 4.
                 let sc: [__m256i; 4] = std::array::from_fn(|g| row_pairs_i8(blk.add(16 + 8 * (8 * h + q + 2 * g))));
-                for t in 4 * q..4 * q + 4 {
+                // The four 32-byte vectors of chunk t (6-bit values of groups 0..4).
+                let values = |t: usize| {
                     let qla = _mm256_loadu_si256(blk.add(144 + 32 * (16 * h + t)) as *const __m256i);
                     let qlb = _mm256_loadu_si256(blk.add(144 + 32 * (16 * h + 8 + t)) as *const __m256i);
                     let qh = _mm256_loadu_si256(blk.add(1168 + 32 * (8 * h + t)) as *const __m256i);
-                    let v = [
+                    [
                         _mm256_or_si256(
                             _mm256_and_si256(qla, m4),
                             _mm256_slli_epi16::<4>(_mm256_and_si256(qh, m2)),
@@ -754,7 +756,26 @@ pub unsafe fn tile_q6_kx8<const R: usize>(
                             _mm256_and_si256(_mm256_srli_epi16::<4>(qlb), m4),
                             _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), m2)),
                         ),
-                    ];
+                    ]
+                };
+                if R == 1 {
+                    // Decode: two chunks of the same sub-blocks summed in 16-bit lanes
+                    // (each maddubs is at most 2·63·127, two fit) before the scale madd.
+                    for t in (4 * q..4 * q + 4).step_by(2) {
+                        let (v0, v1) = (values(t), values(t + 1));
+                        let ap = a.qs.as_ptr().add((rows[0] * nb + b) * QK_K + 128 * h + 4 * t);
+                        for g in 0..4 {
+                            let p = _mm256_add_epi16(
+                                _mm256_maddubs_epi16(v0[g], bcast4(ap.add(32 * g))),
+                                _mm256_maddubs_epi16(v1[g], bcast4(ap.add(32 * g + 4))),
+                            );
+                            isum[0] = _mm256_add_epi32(isum[0], _mm256_madd_epi16(p, sc[g]));
+                        }
+                    }
+                    continue;
+                }
+                for t in 4 * q..4 * q + 4 {
+                    let v = values(t);
                     for r in 0..R {
                         let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 128 * h + 4 * t);
                         for g in 0..4 {
