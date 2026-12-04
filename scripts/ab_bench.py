@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Interleaved A/B of two rllm builds on the same machine.
 
-Usage: python3 scripts/ab_bench.py [--rounds N] [--threads T] [--device cpu|metal] BASE_BIN NEW_BIN <model.gguf> ...
+Usage: python3 scripts/ab_bench.py [--rounds N] [--threads T] [--device cpu|metal] [--base-env K=V]
+                                   BASE_BIN NEW_BIN <model.gguf> ...
 
 For each model, alternates `BASE_BIN bench` and `NEW_BIN bench` (pp128 and tg64) for
-N rounds and prints the median tokens/s of each build and the change. Alternating
+N rounds and prints the median tokens/s of each build and the change. With
+`--base-env K=V` the base runs get that environment variable (e.g. the same binary with
+`RLLM_NO_VNNI=1` against itself). Alternating
 cancels slow drift in machine load (shared CI runners, background apps), which a run
 of one build followed by a run of the other does not.
 """
-import re, statistics, subprocess, sys
+import os, re, statistics, subprocess, sys
 
 args = sys.argv[1:]
-rounds, threads, device = 3, None, "cpu"
-for flag in ("--rounds", "--threads", "--device"):
+rounds, threads, device, base_env = 3, None, "cpu", {}
+for flag in ("--rounds", "--threads", "--device", "--base-env"):
     if flag in args:
         i = args.index(flag)
         val = args[i + 1]
@@ -21,15 +24,18 @@ for flag in ("--rounds", "--threads", "--device"):
             rounds = int(val)
         elif flag == "--threads":
             threads = val
+        elif flag == "--base-env":
+            key, _, value = val.partition("=")
+            base_env[key] = value
         else:
             device = val
 base, new, models = args[0], args[1], args[2:]
 
 
-def run(binary, model):
+def run(binary, model, env=None):
     cmd = [binary, "--device", device] + (["--threads", threads] if threads else [])
     cmd += ["bench", "--model", model, "--prompt-tokens", "128", "--generate-tokens", "64", "--repetitions", "2"]
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    out = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})}).stdout
     return {t: float(v) for t, v in re.findall(r"\| (pp\d+|tg\d+) \| ([0-9.]+) \|", out)}
 
 
@@ -38,8 +44,8 @@ print("| --- | --- | ---: | ---: | ---: |")
 for model in models:
     res = {"base": {}, "new": {}}
     for _ in range(rounds):
-        for name, binary in (("base", base), ("new", new)):
-            for test, v in run(binary, model).items():
+        for name, binary, env in (("base", base, base_env), ("new", new, None)):
+            for test, v in run(binary, model, env).items():
                 res[name].setdefault(test, []).append(v)
     name = model.rsplit("/", 1)[-1].replace(".gguf", "")
     for test in sorted(res["base"]):

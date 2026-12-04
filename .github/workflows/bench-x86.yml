@@ -31,6 +31,7 @@ jobs:
           grep -o -w -E "avx2|fma|avx512f|avx512bw|avx512vl|avx512_vnni|avxvnni|f16c" /proc/cpuinfo | sort -u | tr '\n' ' '; echo
           # Same model name can come with different flags (AVX-512 hidden on some VMs).
           echo "key=$( (grep -m1 'model name' /proc/cpuinfo; grep -m1 '^flags' /proc/cpuinfo) | md5sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "flags=$(grep -o -w -E "avx2|avx512f|avx512vl|avx512_vnni|avxvnni" /proc/cpuinfo | sort -u | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       # llama.cpp is built for the runner's CPU (GGML_NATIVE), so the cache is per CPU model and flags.
       - uses: actions/cache@v4
         id: llama
@@ -68,8 +69,10 @@ jobs:
           ls -la models
       - name: Build rllm
         run: cargo build --release -p rllm-cli
-      - name: Real-model tests
-        run: cargo test --release -p rllm-models -p rllm-rag
+      # CPU unit tests too: they exercise whichever x86 kernels this runner selects
+      # (AVX-512 VNNI only on some runners; CI's test job may land on one without).
+      - name: Real-model and CPU kernel tests
+        run: cargo test --release -p rllm-backend-cpu -p rllm-models -p rllm-rag
       - name: Benchmark vs llama.cpp
         run: |
           export LLAMA_BENCH=$PWD/llama.cpp/build/bin/llama-bench
@@ -94,6 +97,15 @@ jobs:
             python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" ../target-base/release/rllm target/release/rllm \
               models/SmolLM2-135M-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: A/B VNNI vs AVX2 kernels
+        if: contains(steps.cpu.outputs.flags, 'avx512_vnni') && contains(steps.cpu.outputs.flags, 'avx512vl')
+        run: |
+          {
+            echo "#### A/B: AVX2 tile kernels (RLLM_NO_VNNI=1) vs AVX-512 VNNI, same binary (3 interleaved rounds)"
+            echo
+            python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" --base-env RLLM_NO_VNNI=1 target/release/rllm target/release/rllm \
+              models/SmolLM2-135M-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       # Where decode time goes (best effort: needs perf for the runner's kernel).
       - name: Profile decode
         continue-on-error: true
@@ -102,10 +114,11 @@ jobs:
           sudo apt-get install -y -qq "linux-tools-$(uname -r)" > /dev/null || sudo apt-get install -y -qq linux-tools-azure linux-tools-generic > /dev/null
           PATH="$PATH:$(ls -d /usr/lib/linux-tools/*/ | head -1)"
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
           for m in SmolLM2-135M-Instruct-Q8_0.gguf Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf; do
             perf record -q -F 2000 -g -o perf.data -- target/release/rllm --threads "$(nproc)" bench \
               --model models/$m --prompt-tokens 16 --generate-tokens 128 --repetitions 2 > /dev/null
             echo "#### $m (decode-heavy run)"
-            perf report -i perf.data --stdio --no-children --sort symbol --percent-limit 0.7 2> /dev/null \
-              | grep -E "^ +[0-9]" | cut -c1-140 | head -30
+            perf report -i perf.data --stdio --no-children --sort symbol --percent-limit 0.7 2>&1 \
+              | grep -E "^ +[0-9]|rror|ermission" | cut -c1-140 | head -30
           done | tee -a "$GITHUB_STEP_SUMMARY"

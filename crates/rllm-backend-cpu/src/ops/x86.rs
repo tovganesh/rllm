@@ -30,6 +30,20 @@ pub fn has_avx2() -> bool {
     })
 }
 
+/// Whether the CPU also has AVX-512 VNNI with 256-bit (VL) encodings, for the
+/// `vpdpbusd` tile kernels in [`super::x86_vnni`] (Intel Ice Lake / Sapphire Rapids and
+/// later, AMD Zen 4 and later).
+pub fn has_vnni() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        has_avx2()
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::env::var_os("RLLM_NO_VNNI").is_none()
+    })
+}
+
 #[inline(always)]
 unsafe fn f16_at(p: *const u8) -> f32 {
     let bits = u16::from_le_bytes([*p, *p.add(1)]);
@@ -619,19 +633,19 @@ pub unsafe fn tile_q4_0x8<const R: usize>(
 /// 16-bit lanes `[v_r0, v_r0, v_r1, v_r1, ..]` from eight per-row bytes at `p` (the
 /// 16-bit pair sums of row `r` sit in 32-bit lane `r`), unsigned or signed.
 #[inline(always)]
-unsafe fn row_pairs_u8(p: *const u8) -> __m256i {
+pub(super) unsafe fn row_pairs_u8(p: *const u8) -> __m256i {
     let b = _mm_loadl_epi64(p as *const __m128i);
     _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(b, b))
 }
 #[inline(always)]
-unsafe fn row_pairs_i8(p: *const u8) -> __m256i {
+pub(super) unsafe fn row_pairs_i8(p: *const u8) -> __m256i {
     let b = _mm_loadl_epi64(p as *const __m128i);
     _mm256_cvtepi8_epi16(_mm_unpacklo_epi8(b, b))
 }
 
 /// Broadcast of the four activation bytes at `p`.
 #[inline(always)]
-unsafe fn bcast4(p: *const i8) -> __m256i {
+pub(super) unsafe fn bcast4(p: *const i8) -> __m256i {
     _mm256_set1_epi32((p as *const i32).read_unaligned())
 }
 

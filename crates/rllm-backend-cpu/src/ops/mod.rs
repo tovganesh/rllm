@@ -13,6 +13,8 @@ pub mod softmax;
 pub mod tiles;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
+#[cfg(target_arch = "x86_64")]
+pub mod x86_vnni;
 
 /// Minimum number of elements per parallel task for cheap element-wise work. Below
 /// this, Rayon runs the loop inline on the calling thread (no fork/join overhead).

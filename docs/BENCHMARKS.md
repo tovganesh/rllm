@@ -228,6 +228,30 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**x86_64 AVX-512 VNNI tile kernels (PR #36)**
+
+On runners with AVX-512 (AMD EPYC 9V74 when its flags are exposed, Intel Xeon 6900-series), llama.cpp pulled ahead (0.54–1.05x). PR #36 adds `vpdpbusd` versions of the four 8-row tile kernels (`ops/x86_vnni.rs`), selected at run time when `avx512f`, `avx512vl` and `avx512vnni` are present; `RLLM_NO_VNNI=1` forces the AVX2 kernels.
+
+- **Instruction.** `vpdpbusd` multiplies unsigned by signed bytes and adds groups of four products into 32-bit lanes. One instruction replaces AVX2's `maddubs` → `madd` → `add`, and 32-bit lanes remove the 16-bit saturation limits.
+- **Encodings.** The kernels use 256-bit AVX-512VL encodings: the 8-row chunks are 32 bytes, and VL gives 32 vector registers for the per-row accumulators.
+- **Q8_0** weights are signed, so the activations are shifted to unsigned (`a + 128`) and `128·Σw` is subtracted per block. Q4_0 / Q4_K nibbles and Q6_K's 6-bit values go in the unsigned operand directly.
+- **K-quant sub-block scales** are applied with one `vpmulld` per sub-block.
+
+Same-binary A/B on an AMD EPYC 9V74 runner (AVX2 kernels with `RLLM_NO_VNNI=1` against VNNI, 3 interleaved rounds):
+
+| model | prompt (pp128) | decode (tg64) |
+| --- | ---: | ---: |
+| SmolLM2 Q8_0 | 566 → 638 (+13%) | 194 → 203 (+4%) |
+| 1B Q8_0 | 106 → 131 (+23%) | 25.0 → 25.0 |
+| 1B Q4_K_M | 147 → 199 (+36%) | 30.4 → 33.4 (+10%) |
+| 1B Q4_0 | 140 → 192 (+38%) | 34.6 → 36.9 (+7%) |
+
+Against llama.cpp on that runner, 1B prompts went from 0.80–0.92x behind to **1.05–1.22x** ahead. 1B decode is at 0.78–1.05x and SmolLM2 prompts at 0.61–0.86x. On AVX2-only runners nothing changes (two A/B runs against `main`, within ±5%).
+
+**Rust version.** The AVX-512 intrinsics are stable since Rust 1.89. The minimum supported Rust version, the CI MSRV job and the Docker images therefore move from 1.88 to 1.89.
+
+**Testing.** Neither Rosetta nor every CI runner has AVX-512. Intel's SDE emulator would make it deterministic, but Intel's download page refuses scripted downloads and the only CI action for it mirrors Intel's binaries from a third-party repository, so it is not used. The x86 benchmark job now also runs the CPU unit tests, which compare the tile kernels against the row-major kernels, and on the EPYC 9V74 runner they passed with the VNNI kernels selected. VNNI kernels are tested whenever a run (CI `linux-x86_64` or the benchmark) lands on an AVX-512 machine.
+
 **x86_64 K-quant tile tuning and same-VM A/B (PR #35)**
 
 The x86 benchmark now also builds `origin/main` on the same VM and alternates the two builds (`scripts/ab_bench.py`, 3 rounds, medians). Runner CPUs differ between runs (AVX2-only AMD EPYC 7763, EPYC 9V74 with or without AVX-512 exposed, Intel Xeon 6900-series with AMX), so before/after numbers are only comparable within one job.

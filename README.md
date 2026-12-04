@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/tovganesh/rllm/actions/workflows/ci.yml/badge.svg)](https://github.com/tovganesh/rllm/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Status](https://img.shields.io/badge/status-early%20prototype-yellow.svg)](#-project-status)
 
 A modular, multi-backend LLM inference engine and hybrid RAG platform written in Rust from the ground up.
@@ -26,7 +26,7 @@ Legend: ✅ implemented · 🟡 partial / prototype · ⛔ stub · 📋 planned 
 | Q4_0 / Q8_0 quantized linear layers | ✅ | Decode quantizes activations to Q8 and uses ARM `SDOT` int8 dot products (runtime-detected; scalar fallback); batches of 32+ rows dequantize and use the GEMM above. |
 | Q4_K, Q6_K, Q5_0 weights (Q4_K_M files) | ✅ | Q4_K / Q6_K run natively on CPU (SDOT kernels on Q8_K activations, as llama.cpp) and Metal (dedicated matrix-vector kernels, K-quant GEMM tiles). Q5_0 is expanded losslessly to Q8_0. On CPU, Q4_0 is repacked into interleaved 4-row groups with SDOT decode and i8mm (`SMMLA`) batched kernels; Q8_0 batches use `SMMLA` on rows interleaved on the fly. |
 | F16, BF16, Q4_1, Q5_1, Q5_K weights | 🟡 | F16 linear and embedding weights stay F16 (NEON kernels widen in registers; Metal F16 kernels). Q4_1 / Q5_1 / Q5_K are converted to Q8_0 at load; BF16 becomes F32. |
-| AVX2 / AVX-512 kernels | 🟡 | AVX2 (+FMA, F16C), runtime-detected: Q8_0 / Q4_0 / Q4_K / Q6_K weights repacked into 8-row interleaved tiles with AVX2 tile kernels (decode and prompts), int8 dot products for other cases, F16 weights and F16 KV attention, F32 dots. On a 4-vCPU AVX2 GitHub runner, Llama-3.2-1B prompts run at 0.92–1.45x of llama.cpp and decode at 0.88–0.99x (SmolLM2: 0.73–0.94x / 0.90–1.04x). No AVX-512 / VNNI / AMX kernels (llama.cpp uses AMX for Q8_0 / Q4_0 prompts on Intel Xeon 6900-series CPUs). |
+| AVX2 / AVX-512 kernels | ✅ | AVX2 (+FMA, F16C) and AVX-512 VNNI, runtime-detected: Q8_0 / Q4_0 / Q4_K / Q6_K weights repacked into 8-row interleaved tiles with AVX2 or `vpdpbusd` tile kernels (decode and prompts), int8 dot products for other cases, F16 weights and F16 KV attention, F32 dots. On 4-vCPU GitHub runners Llama-3.2-1B prompts run at 1.05–1.38x of llama.cpp and decode at 0.78–1.08x (SmolLM2: prompts 0.61–1.08x, decode 0.69–1.02x). No AMX kernels (llama.cpp uses AMX for Q8_0 / Q4_0 prompts on Intel Xeon 6900-series CPUs). |
 | PagedAttention kernel (CPU) | ✅ | Causal prefill and batched decode; parallel over (row, head). |
 | Metal executor (`--device metal`) | ✅ | Whole forward pass in one command buffer: F32 / F16 / Q8_0 / Q4_0 / Q4_K / Q6_K matrix-vector, small-batch (2–32 tokens) and tiled `simdgroup_matrix` GEMM kernels, FlashAttention-style tiled prefill attention (half-precision K/V tiles, in-simdgroup online softmax), GPU-resident paged KV cache (F16 by default), split-context decode attention for long contexts. Perplexity within 0.02% of llama.cpp Metal and greedy output identical (SmolLM2-135M, Llama-3.2-1B). macOS only. |
 | CUDA backend | 📋 | No crate yet. |
@@ -100,7 +100,7 @@ Remaining limitations:
 - **P0 — Correctness:** ✅ done — projection layout, causal prefill, per-token RoPE, prefix-cache block ownership, aligned storage, input bounds, numerical reference tests.
 - **P1 — Real models:** ✅ done — GGUF loading, BPE and WordPiece tokenizers, chat templates, `rllm generate`, real-model chat completions, BERT embedding models, LLM-generated RAG answers with verified citations.
 - **P2 — Serving:** ✅ done — dedicated engine thread with per-request channels, SSE streaming, cancellation on disconnect, queue/`max_tokens`/body limits with 429s, structured errors, Prometheus metrics, graceful shutdown.
-- **P3 — Performance & backends:** 🟡 CPU and Metal done — int8 `SDOT` kernels, Accelerate GEMM, parallelism tuning, a spinning decode thread pool, small-batch (2–32 token) kernels, prompt-lookup speculative decoding, GQA-grouped attention, native Q4_K / Q6_K kernels on CPU and Metal, repacked Q4_0 with i8mm, a Metal executor with tiled attention, perplexity/greedy parity tests against llama.cpp CPU and Metal. GQA-shared Metal decode attention, native F16 weights. AVX2 kernels and 8-row interleaved weight tiles on x86_64. Remaining: AVX-512 / VNNI, Q5_K kernels, CUDA.
+- **P3 — Performance & backends:** 🟡 CPU and Metal done — int8 `SDOT` kernels, Accelerate GEMM, parallelism tuning, a spinning decode thread pool, small-batch (2–32 token) kernels, prompt-lookup speculative decoding, GQA-grouped attention, native Q4_K / Q6_K kernels on CPU and Metal, repacked Q4_0 with i8mm, a Metal executor with tiled attention, perplexity/greedy parity tests against llama.cpp CPU and Metal. GQA-shared Metal decode attention, native F16 weights. AVX2 and AVX-512 VNNI kernels with 8-row interleaved weight tiles on x86_64. Remaining: AMX, Q5_K kernels, CUDA.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the target design and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark status.
 
@@ -129,7 +129,7 @@ rllm/
 ## 🛠️ Local Development
 
 ### Prerequisites
-- Rust 1.88+ (required by locked dependencies)
+- Rust 1.89+ (AVX-512 intrinsics in the x86 kernels; also required by locked dependencies)
 
 ### Build & Test
 ```bash
@@ -138,7 +138,7 @@ cargo test --workspace
 cargo doc --workspace --no-deps --open
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests on macOS arm64 (including the Metal tests), Linux x86_64 and Linux arm64, plus a `cargo check` on the minimum supported Rust version (1.88). Tests that need GGUF files under `models/` skip themselves when the files are absent.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests on macOS arm64 (including the Metal tests), Linux x86_64 and Linux arm64, plus a `cargo check` on the minimum supported Rust version (1.89). Tests that need GGUF files under `models/` skip themselves when the files are absent.
 
 ### Run a real model
 
