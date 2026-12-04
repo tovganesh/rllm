@@ -94,8 +94,8 @@ SmolLM2-135M pp128 on Metal is noisy in this script (single runs of the same bui
 | SmolLM2-135M Q4_0 | tg128 | 260 | 271 | 1.04x |
 | Llama-3.2-1B Q8_0 | pp128 / pp512 | 78 / 73 | 97 / 85 | **1.25x / 1.16x** |
 | Llama-3.2-1B Q8_0 | tg128 | 27 | 27 | 0.99x |
-| Llama-3.2-1B Q4_K_M | pp128 / pp512 | 101 / 100 | 101 / 92 | 1.00x / 0.92x |
-| Llama-3.2-1B Q4_K_M | tg128 | 36 | 32 | 0.88x |
+| Llama-3.2-1B Q4_K_M | pp128 / pp512 | 103 / 97 | 127 / 113 | **1.23x / 1.17x** (PR #35; 1.00x / 0.92x before) |
+| Llama-3.2-1B Q4_K_M | tg128 | 38 | 34 | 0.89x (PR #35; 0.88x before) |
 | Llama-3.2-1B Q4_0 | pp128 / pp512 | 84 / 91 | 121 / 107 | **1.45x / 1.18x** |
 | Llama-3.2-1B Q4_0 | tg128 | 38 | 37 | 0.99x |
 
@@ -227,6 +227,23 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 **Behind:**
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
+
+**x86_64 K-quant tile tuning and same-VM A/B (PR #35)**
+
+The x86 benchmark now also builds `origin/main` on the same VM and alternates the two builds (`scripts/ab_bench.py`, 3 rounds, medians). Runner CPUs differ between runs (AVX2-only AMD EPYC 7763, EPYC 9V74 with or without AVX-512 exposed, Intel Xeon 6900-series with AMX), so before/after numbers are only comparable within one job.
+
+**What the profile showed.** In 1B Q4_K_M decode, the Q6_K and Q4_K tile kernels took 40% and 34% of the time. They read weights at ~23 GB/s, against ~34 GB/s for the Q8_0 tile, which matches llama.cpp. They were limited by instruction issue, at ~2.8 weight bytes per instruction against 4.6 for Q8_0.
+
+**Changes.**
+- **Q4_K:** one load per chunk now serves both nibble sub-blocks; it previously took two passes.
+- **Q6_K decode:** two chunks of the same sub-block are summed in 16-bit lanes before the scale `madd`. Each `maddubs` is at most 2·63·127, so two fit.
+- **Q8_K activation quantization:** it rounds with the 1.5·2²³ trick instead of a `rintf` call, which is 1.6% of the profile: baseline x86_64 has no `roundps`.
+
+**Results.** Same-VM A/B on an AMD EPYC 7763, 1B Q4_K_M:
+- prompts 101 → 128 tok/s (+26%);
+- decode 31.2 → 35.1 tok/s (+12.5%).
+
+1B Q4_0 decode gained 4%, and SmolLM2 Q8_0 was unchanged. **Tests:** a wrong activation offset in the new Q6_K decode path fails the tile test, and a new test checks the rounding against `round_ties_even` for 400,001 values and the ties.
 
 **x86_64 8-row tiles (PR #34)**
 

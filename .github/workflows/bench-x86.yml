@@ -80,6 +80,20 @@ jobs:
               models/SmolLM2-135M-Instruct-Q8_0.gguf models/SmolLM2-135M-Instruct-Q4_K_M.requant.gguf models/SmolLM2-135M-Instruct-Q4_0.requant.gguf \
               models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Same-VM A/B against the base branch: runner CPUs differ between runs, so changes
+      # are only comparable within one job.
+      - name: A/B vs main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          git fetch -q --depth 1 origin main
+          git worktree add -q ../base FETCH_HEAD
+          (cd ../base && cargo build -q --release -p rllm-cli --target-dir ../target-base)
+          {
+            echo "#### A/B: origin/main vs this branch (3 interleaved rounds)"
+            echo
+            python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" ../target-base/release/rllm target/release/rllm \
+              models/SmolLM2-135M-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       # Where decode time goes (best effort: needs perf for the runner's kernel).
       - name: Profile decode
         continue-on-error: true
@@ -88,10 +102,10 @@ jobs:
           sudo apt-get install -y -qq "linux-tools-$(uname -r)" > /dev/null || sudo apt-get install -y -qq linux-tools-azure linux-tools-generic > /dev/null
           PATH="$PATH:$(ls -d /usr/lib/linux-tools/*/ | head -1)"
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          for m in SmolLM2-135M-Instruct-Q8_0.gguf Llama-3.2-1B-Instruct-Q4_0.requant.gguf; do
+          for m in SmolLM2-135M-Instruct-Q8_0.gguf Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf; do
             perf record -q -F 2000 -g -o perf.data -- target/release/rllm --threads "$(nproc)" bench \
               --model models/$m --prompt-tokens 16 --generate-tokens 128 --repetitions 2 > /dev/null
             echo "#### $m (decode-heavy run)"
-            perf report -i perf.data --stdio --no-children --sort symbol --percent-limit 1.5 2> /dev/null \
+            perf report -i perf.data --stdio --no-children --sort symbol --percent-limit 0.7 2> /dev/null \
               | grep -E "^ +[0-9]" | cut -c1-140 | head -30
           done | tee -a "$GITHUB_STEP_SUMMARY"
