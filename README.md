@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/tovganesh/rllm/actions/workflows/ci.yml/badge.svg)](https://github.com/tovganesh/rllm/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Status](https://img.shields.io/badge/status-early%20prototype-yellow.svg)](#-project-status)
 
 A modular, multi-backend LLM inference engine and hybrid RAG platform written in Rust from the ground up.
@@ -129,7 +129,7 @@ rllm/
 ## 🛠️ Local Development
 
 ### Prerequisites
-- Rust 1.88+ (required by locked dependencies)
+- Rust 1.89+ (AVX-512 intrinsics in the x86 kernels; also required by locked dependencies)
 
 ### Build & Test
 ```bash
@@ -138,7 +138,7 @@ cargo test --workspace
 cargo doc --workspace --no-deps --open
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests on macOS arm64 (including the Metal tests), Linux x86_64 and Linux arm64, plus a `cargo check` on the minimum supported Rust version (1.88). Tests that need GGUF files under `models/` skip themselves when the files are absent.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests on macOS arm64 (including the Metal tests), Linux x86_64 and Linux arm64, plus a `cargo check` on the minimum supported Rust version (1.89). Tests that need GGUF files under `models/` skip themselves when the files are absent.
 
 ### Run a real model
 
