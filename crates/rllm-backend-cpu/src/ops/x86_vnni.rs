@@ -283,28 +283,32 @@ unsafe fn row_pairs_i8_interleaved(p: *const u8) -> __m256i {
 
 // ── 512-bit variants (`*_z`, used when [`super::x86::has_vnni512`]) ──
 // Chunks t and t + 1 of a group are adjacent 32-byte runs, so one 512-bit load holds
-// both: lanes 0..8 are chunk t's eight rows, lanes 8..16 chunk t + 1's. The matching
-// activations (bytes 4t..4t + 4 and 4t + 4..4t + 8) are spread over the two halves with
-// one `vpermd`, so each `vpdpbusd` does two chunks; the halves are added once per block
-// or sub-block. On CPUs with full-width 512-bit units (Zen 5, Intel) this doubles the
-// work per instruction; on Zen 4 it halves the instruction count.
+// both. One `vpermd` per load (shared by every activation row of the tile) interleaves
+// them so that lanes 2r and 2r + 1 hold row r's bytes of chunks t and t + 1; the eight
+// matching activation bytes then load with a single memory `vpbroadcastq`, and each
+// `vpdpbusd` does two chunks. Lane pairs are added once per block or sub-block. (A first
+// version spread the activations over the two halves with a `vpermd` per activation row
+// instead: 14-22% slower than the 256-bit kernels for Q4_0 / Q4_K prompts on Intel
+// Xeon 8573C and AMD EPYC 9V74, as that shuffle runs on a single port.)
 
-/// Activation bytes `p[0..4]` broadcast to lanes 0..8 and `p[4..8]` to lanes 8..16.
-#[inline(always)]
-unsafe fn act2(p: *const i8) -> __m512i {
-    let idx = _mm512_set_epi32(1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
-    _mm512_permutexvar_epi32(idx, _mm512_castsi128_si512(_mm_loadl_epi64(p as *const __m128i)))
-}
-
-/// The two 256-bit halves of `v` added (chunk t's and chunk t + 1's partial sums).
-#[inline(always)]
-unsafe fn fold(v: __m512i) -> __m256i {
-    _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v))
-}
-
+/// Two adjacent 32-byte chunks at `p`, interleaved: lane 2r = row r of chunk t, lane
+/// 2r + 1 = row r of chunk t + 1.
 #[inline(always)]
 unsafe fn load2(p: *const u8) -> __m512i {
-    _mm512_loadu_si512(p as *const __m512i)
+    let idx = _mm512_set_epi32(15, 7, 14, 6, 13, 5, 12, 4, 11, 3, 10, 2, 9, 1, 8, 0);
+    _mm512_permutexvar_epi32(idx, _mm512_loadu_si512(p as *const __m512i))
+}
+
+/// The eight activation bytes at `p` (chunks t and t + 1) in every 64-bit lane.
+#[inline(always)]
+unsafe fn act2(p: *const i8) -> __m512i {
+    _mm512_set1_epi64((p as *const i64).read_unaligned())
+}
+
+/// Lane pairs of `v` added: row r's sum (chunks t and t + 1) in lane r.
+#[inline(always)]
+unsafe fn fold(v: __m512i) -> __m256i {
+    _mm512_cvtepi64_epi32(_mm512_add_epi32(v, _mm512_srli_epi64::<32>(v)))
 }
 
 /// [`tile_q8_0x8`] on 512-bit registers.
