@@ -31,7 +31,7 @@ jobs:
           grep -o -w -E "avx2|fma|avx512f|avx512bw|avx512vl|avx512_vnni|avxvnni|f16c" /proc/cpuinfo | sort -u | tr '\n' ' '; echo
           # Same model name can come with different flags (AVX-512 hidden on some VMs).
           echo "key=$( (grep -m1 'model name' /proc/cpuinfo; grep -m1 '^flags' /proc/cpuinfo) | md5sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-          echo "flags=$(grep -o -w -E "avx2|avx512f|avx512vl|avx512_vnni|avxvnni" /proc/cpuinfo | sort -u | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          echo "flags=$(grep -o -w -E "avx2|avx512f|avx512bw|avx512vl|avx512_vnni|avxvnni" /proc/cpuinfo | sort -u | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       # llama.cpp is built for the runner's CPU (GGML_NATIVE), so the cache is per CPU model and flags.
       - uses: actions/cache@v4
         id: llama
@@ -104,6 +104,15 @@ jobs:
             echo "#### A/B: AVX2 tile kernels (RLLM_NO_VNNI=1) vs AVX-512 VNNI, same binary (3 interleaved rounds)"
             echo
             python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" --base-env RLLM_NO_VNNI=1 target/release/rllm target/release/rllm \
+              models/SmolLM2-135M-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: A/B 512-bit vs 256-bit VNNI kernels
+        if: contains(steps.cpu.outputs.flags, 'avx512_vnni') && contains(steps.cpu.outputs.flags, 'avx512bw')
+        run: |
+          {
+            echo "#### A/B: 256-bit VNNI kernels (RLLM_VNNI256=1) vs 512-bit, same binary (3 interleaved rounds)"
+            echo
+            python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" --base-env RLLM_VNNI256=1 target/release/rllm target/release/rllm \
               models/SmolLM2-135M-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # Where decode time goes (best effort: needs perf for the runner's kernel).

@@ -44,6 +44,16 @@ pub fn has_vnni() -> bool {
     })
 }
 
+/// Whether the 512-bit VNNI tile kernels ([`super::x86_vnni`]'s `*_z`) are used: VNNI
+/// plus AVX-512BW (16-bit shifts on 512-bit registers). `RLLM_VNNI256=1` keeps the
+/// 256-bit VNNI kernels (for A/B comparisons).
+pub fn has_vnni512() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        has_vnni() && std::arch::is_x86_feature_detected!("avx512bw") && std::env::var_os("RLLM_VNNI256").is_none()
+    })
+}
+
 #[inline(always)]
 unsafe fn f16_at(p: *const u8) -> f32 {
     let bits = u16::from_le_bytes([*p, *p.add(1)]);
