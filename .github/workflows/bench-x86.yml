@@ -110,9 +110,9 @@ jobs:
         if: contains(steps.cpu.outputs.flags, 'avx512_vnni') && contains(steps.cpu.outputs.flags, 'avx512bw')
         run: |
           {
-            echo "#### A/B: 256-bit VNNI kernels (RLLM_VNNI256=1) vs 512-bit, same binary (3 interleaved rounds)"
+            echo "#### A/B: 256-bit VNNI kernels (RLLM_VNNI256=1) vs 512-bit (RLLM_VNNI512=1), same binary (3 interleaved rounds)"
             echo
-            python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" --base-env RLLM_VNNI256=1 target/release/rllm target/release/rllm \
+            python3 scripts/ab_bench.py --rounds 3 --threads "$(nproc)" --base-env RLLM_VNNI256=1 --new-env RLLM_VNNI512=1 target/release/rllm target/release/rllm \
               models/SmolLM2-135M-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # Where decode time goes (best effort: needs perf for the runner's kernel).
