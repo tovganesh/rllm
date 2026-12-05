@@ -1,0 +1,30 @@
+{
+ "model": "Qwen3-0.6B-Q8_0.gguf",
+ "generator": "llama-completion greedy (--temp 0 --top-k 1 -ngl 0), -n 32",
+ "cases": [
+  {
+   "prompt": "The capital of France is",
+   "max_tokens": 32,
+   "completion": " Paris. The capital of France is also the capital of the Republic of France. The capital of France is also the capital of the European Union. The capital of",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "max_tokens": 32,
+   "completion": "    if n == 0:\n        return 0\n    elif n == 1:\n        return 1\n    else:\n        return fibonacci(n-",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "Rust is a systems programming language that",
+   "max_tokens": 32,
+   "completion": " is known for its performance and efficiency. It is often used in embedded systems and other low-level programming tasks. Rust has a strong type system and is designed to",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "<|im_start|>user\nWhat is the boiling point of water at sea level?<|im_end|>\n<|im_start|>assistant\n",
+   "max_tokens": 32,
+   "completion": "<think>\nOkay, so I need to figure out the boiling point of water at sea level. Hmm, I remember that boiling point is the temperature at which a",
+   "stopped_on_eos": false
+  }
+ ]
+}

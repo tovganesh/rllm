@@ -57,6 +57,7 @@ impl StubModel {
                 rms_norm_eps: 1e-5,
                 rope_theta: 10000.0,
                 max_position_embeddings: 512,
+                attention_head_dim: None,
             },
             peak,
             pass_us,

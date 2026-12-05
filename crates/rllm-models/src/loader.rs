@@ -1,7 +1,19 @@
 //! Loading LLaMA-family models from GGUF files.
 //!
-//! Supported today: `general.architecture = "llama"` (LLaMA 2/3, SmolLM, Mistral-style
-//! models exported with the llama architecture). Weight types:
+//! Supported `general.architecture` values:
+//!
+//! | Architecture | Models | Differences from `llama` |
+//! | :--- | :--- | :--- |
+//! | `llama` | LLaMA 2/3, SmolLM, Mistral-style exports | — |
+//! | `qwen2` | Qwen2, Qwen2.5 | Q/K/V biases; NeoX RoPE |
+//! | `qwen3` | Qwen3 (dense) | per-head Q/K RMSNorm; head size from `attention.key_length`; NeoX RoPE |
+//!
+//! NeoX RoPE rotates element `i` of a head with element `i + head_dim / 2`; the backends
+//! rotate adjacent pairs. The loader reorders each head's Q and K weight rows (and their
+//! biases and norm weights) so that adjacent pairs hold the NeoX pairs. Queries and keys
+//! get the same reordering, so attention scores are unchanged.
+//!
+//! Weight types:
 //!
 //! | GGUF type | Handling |
 //! | :--- | :--- |
@@ -66,12 +78,8 @@ impl Default for LoadOptions {
 impl LlamaConfig {
     /// Reads a LLaMA-architecture configuration from GGUF metadata.
     pub fn from_gguf(g: &GgufFile, opts: &LoadOptions) -> Result<Self> {
-        let arch = g.get_str("general.architecture")?;
-        if arch != "llama" {
-            return Err(RllmError::ModelError(format!(
-                "Unsupported architecture '{arch}' (only 'llama' is supported)"
-            )));
-        }
+        let arch = Arch::from_gguf(g)?;
+        let arch = arch.name();
         let key = |k: &str| format!("{arch}.{k}");
 
         let hidden_size = g.get_u64(&key("embedding_length"))? as usize;
@@ -86,12 +94,20 @@ impl LlamaConfig {
                 "hidden size {hidden_size} not divisible by {num_attention_heads} heads"
             )));
         }
-        let head_dim = hidden_size / num_attention_heads;
-        for k in ["attention.key_length", "rope.dimension_count"] {
+        // The head size defaults to hidden / heads; Qwen3 sets it explicitly.
+        let key_length = g
+            .get(&key("attention.key_length"))
+            .and_then(GgufValue::as_u64)
+            .map(|v| v as usize);
+        let head_dim = key_length.unwrap_or(hidden_size / num_attention_heads);
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(RllmError::ModelError(format!("invalid head size {head_dim}")));
+        }
+        for k in ["attention.value_length", "rope.dimension_count"] {
             if let Some(v) = g.get(&key(k)).and_then(GgufValue::as_u64) {
                 if v as usize != head_dim {
                     return Err(RllmError::ModelError(format!(
-                        "{arch}.{k} = {v} differs from hidden/heads = {head_dim}; not supported yet"
+                        "{arch}.{k} = {v} differs from the head size {head_dim}; not supported yet"
                     )));
                 }
             }
@@ -117,7 +133,47 @@ impl LlamaConfig {
                 .and_then(GgufValue::as_f64)
                 .unwrap_or(10000.0) as f32,
             max_position_embeddings,
+            attention_head_dim: (head_dim * num_attention_heads != hidden_size).then_some(head_dim),
         })
+    }
+}
+
+/// Decoder architectures the loader understands (`general.architecture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    /// LLaMA 2/3, SmolLM and other `llama` exports.
+    Llama,
+    /// Qwen2 / Qwen2.5: Q/K/V biases, NeoX RoPE.
+    Qwen2,
+    /// Qwen3 dense: per-head Q/K norms, NeoX RoPE.
+    Qwen3,
+}
+
+impl Arch {
+    /// Reads `general.architecture`.
+    pub fn from_gguf(g: &GgufFile) -> Result<Self> {
+        match g.get_str("general.architecture")? {
+            "llama" => Ok(Self::Llama),
+            "qwen2" => Ok(Self::Qwen2),
+            "qwen3" => Ok(Self::Qwen3),
+            other => Err(RllmError::ModelError(format!(
+                "Unsupported architecture '{other}' (supported: llama, qwen2, qwen3)"
+            ))),
+        }
+    }
+
+    /// The GGUF metadata prefix.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Llama => "llama",
+            Self::Qwen2 => "qwen2",
+            Self::Qwen3 => "qwen3",
+        }
+    }
+
+    /// Whether RoPE rotates each head's halves (NeoX) rather than adjacent pairs.
+    pub fn neox_rope(self) -> bool {
+        matches!(self, Self::Qwen2 | Self::Qwen3)
     }
 }
 
@@ -140,14 +196,39 @@ impl<B: Backend> LlamaModel<B> {
                 "GGUF loading currently targets the CPU backend only".to_string(),
             ));
         }
+        let arch = Arch::from_gguf(&gguf.header)?;
         let h = config.hidden_size;
         let head_dim = config.head_dim();
-        let kv_dim = config.num_key_value_heads * head_dim;
+        let q_dim = config.q_dim();
+        let (nq, nkv) = (config.num_attention_heads, config.num_key_value_heads);
+        let kv_dim = nkv * head_dim;
         let inter = config.intermediate_size;
 
         let requant = opts.requantize_to_q8_0;
         let weight = |name: &str, shape: &[usize]| load_weight(gguf, name, shape, requant);
         let norm = |name: &str| load_tensor(gguf, name, &[h], false);
+        // Optional F32 vector (biases, Q/K norms).
+        let optional = |name: &str, len: usize| -> Result<Option<Tensor>> {
+            match gguf.tensor_info(name) {
+                Some(_) => Ok(Some(load_tensor(gguf, name, &[len], false)?)),
+                None => Ok(None),
+            }
+        };
+        // NeoX RoPE: reorder each head's rows so the rotated pairs are adjacent.
+        let neox = arch.neox_rope();
+        let rope_rows = |t: Tensor, heads: usize| -> Result<Tensor> {
+            if neox {
+                neox_to_adjacent_rows(&t, heads, head_dim)
+            } else {
+                Ok(t)
+            }
+        };
+        let rope_vec = |t: Option<Tensor>, heads: usize| -> Result<Option<Tensor>> {
+            t.map(|t| rope_rows(t.reshape(Shape::new(vec![heads * head_dim, 1]))?, heads))
+                .transpose()?
+                .map(|t| t.reshape(Shape::new(vec![heads * head_dim])))
+                .transpose()
+        };
 
         let embed_tokens = weight("token_embd.weight", &[config.vocab_size, h])?;
         let lm_head = if gguf.tensor_info("output.weight").is_some() {
@@ -163,11 +244,16 @@ impl<B: Backend> LlamaModel<B> {
             layers.push(LlamaDecoderLayer {
                 input_layernorm: norm(&p("attn_norm"))?,
                 self_attn: LlamaAttention {
-                    qkv_proj: None,
-                    q_proj: weight(&p("attn_q"), &[h, h])?,
-                    k_proj: weight(&p("attn_k"), &[kv_dim, h])?,
+                    q_proj: rope_rows(weight(&p("attn_q"), &[q_dim, h])?, nq)?,
+                    k_proj: rope_rows(weight(&p("attn_k"), &[kv_dim, h])?, nkv)?,
                     v_proj: weight(&p("attn_v"), &[kv_dim, h])?,
-                    o_proj: weight(&p("attn_output"), &[h, h])?,
+                    o_proj: weight(&p("attn_output"), &[h, q_dim])?,
+                    q_bias: rope_vec(optional(&format!("blk.{i}.attn_q.bias"), q_dim)?, nq)?,
+                    k_bias: rope_vec(optional(&format!("blk.{i}.attn_k.bias"), kv_dim)?, nkv)?,
+                    v_bias: optional(&format!("blk.{i}.attn_v.bias"), kv_dim)?,
+                    q_norm: rope_vec(optional(&p("attn_q_norm"), head_dim)?, 1)?,
+                    k_norm: rope_vec(optional(&p("attn_k_norm"), head_dim)?, 1)?,
+                    qkv_proj: None,
                 },
                 post_attention_layernorm: norm(&p("ffn_norm"))?,
                 mlp: LlamaMlp {
@@ -196,11 +282,13 @@ impl<B: Backend> LlamaModel<B> {
         let sin_table = Tensor::from_f32(&sin_raw, table_shape, dev)?;
 
         info!(
-            "Model: {} layers, hidden {}, {} heads / {} KV heads, vocab {}, context {}",
+            "Model ({}): {} layers, hidden {}, {} heads / {} KV heads of {}, vocab {}, context {}",
+            arch.name(),
             config.num_hidden_layers,
             h,
             config.num_attention_heads,
             config.num_key_value_heads,
+            head_dim,
             config.vocab_size,
             config.max_position_embeddings
         );
@@ -256,6 +344,34 @@ pub(crate) fn load_weight(g: &MappedGguf, name: &str, shape: &[usize], requantiz
         DType::Q8_0,
         Device::Cpu,
         Storage::Cpu(CpuStorage::from_bytes(bytes)),
+    ))
+}
+
+/// Reorders the rows of a `[heads * head_dim, cols]` matrix so that, within each head,
+/// row `2i` is original row `i` and row `2i + 1` is original row `i + head_dim / 2`. Works
+/// on any row-major storage type (rows are moved as raw bytes).
+pub(crate) fn neox_to_adjacent_rows(t: &Tensor, heads: usize, head_dim: usize) -> Result<Tensor> {
+    let dims = t.dims();
+    if dims.len() != 2 || dims[0] != heads * head_dim || !head_dim.is_multiple_of(2) {
+        return Err(RllmError::ModelError(format!(
+            "cannot reorder {dims:?} as {heads} heads of {head_dim}"
+        )));
+    }
+    let row_bytes = t.dtype().storage_bytes(dims[1]);
+    let src = &t.storage().as_cpu()?.as_bytes()[t.offset()..t.offset() + row_bytes * dims[0]];
+    let half = head_dim / 2;
+    let mut out = Vec::with_capacity(src.len());
+    for head in 0..heads {
+        for j in 0..head_dim {
+            let r = head * head_dim + if j % 2 == 0 { j / 2 } else { half + j / 2 };
+            out.extend_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
+        }
+    }
+    Ok(Tensor::new(
+        t.shape().clone(),
+        t.dtype(),
+        Device::Cpu,
+        Storage::Cpu(CpuStorage::from_bytes(out)),
     ))
 }
 
@@ -359,5 +475,52 @@ impl<B: Backend> GgufBundle<B> {
             chat_template,
             name,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NeoX RoPE on `W x` equals adjacent-pair RoPE on `W' x` with `W'` from
+    /// [`neox_to_adjacent_rows`], up to the same reordering — so q·k is unchanged.
+    #[test]
+    fn neox_row_reorder_matches_neox_rope() {
+        let (heads, hd, cols, pos) = (3, 8, 5, 7.0f32);
+        let w: Vec<f32> = (0..heads * hd * cols)
+            .map(|i| ((i * 37 % 23) as f32 - 11.0) / 7.0)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 - 2.0) / 3.0).collect();
+        let t = Tensor::from_f32(&w, Shape::new(vec![heads * hd, cols]), Device::Cpu).unwrap();
+        let w2 = neox_to_adjacent_rows(&t, heads, hd).unwrap().to_vec::<f32>().unwrap();
+        let mv = |w: &[f32]| -> Vec<f32> {
+            w.chunks(cols)
+                .map(|r| r.iter().zip(&x).map(|(a, b)| a * b).sum())
+                .collect()
+        };
+        let angle = |i: usize| pos / 10000f32.powf(2.0 * i as f32 / hd as f32);
+        let (mut neox, mut adj) = (mv(&w), mv(&w2));
+        for h in neox.chunks_mut(hd) {
+            for i in 0..hd / 2 {
+                let (s, c) = angle(i).sin_cos();
+                let (a, b) = (h[i], h[i + hd / 2]);
+                h[i] = a * c - b * s;
+                h[i + hd / 2] = a * s + b * c;
+            }
+        }
+        for h in adj.chunks_mut(hd) {
+            for i in 0..hd / 2 {
+                let (s, c) = angle(i).sin_cos();
+                let (a, b) = (h[2 * i], h[2 * i + 1]);
+                h[2 * i] = a * c - b * s;
+                h[2 * i + 1] = a * s + b * c;
+            }
+        }
+        for head in 0..heads {
+            for i in 0..hd / 2 {
+                let (n, a) = (&neox[head * hd..], &adj[head * hd..]);
+                assert!((n[i] - a[2 * i]).abs() < 1e-5 && (n[i + hd / 2] - a[2 * i + 1]).abs() < 1e-5);
+            }
+        }
     }
 }

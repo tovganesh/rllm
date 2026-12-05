@@ -1,4 +1,10 @@
-//! LLaMA 3.x / Mistral / Qwen architecture with Grouped-Query Attention (GQA) and PagedAttention decoding.
+//! LLaMA-family decoder (LLaMA 2/3, SmolLM, Qwen2/2.5, Qwen3) with Grouped-Query
+//! Attention (GQA) and PagedAttention decoding.
+//!
+//! Architecture variants are expressed through optional tensors: Q/K/V biases (Qwen2) and
+//! per-head Q/K RMSNorms (Qwen3). Models whose RoPE rotates each head's two halves
+//! (NeoX style, as in Qwen) have their Q/K weight rows reordered at load so the
+//! adjacent-pair rotation used here gives the same attention scores.
 
 use crate::config::LlamaConfig;
 use crate::init::SyntheticInit;
@@ -21,6 +27,32 @@ pub struct LlamaAttention {
     pub k_proj: Tensor,
     pub v_proj: Tensor,
     pub o_proj: Tensor,
+    /// Optional F32 biases added to the Q, K and V projections (Qwen2).
+    pub q_bias: Option<Tensor>,
+    pub k_bias: Option<Tensor>,
+    pub v_bias: Option<Tensor>,
+    /// Optional per-head RMSNorm weights `[head_dim]` applied to queries and keys before
+    /// RoPE (Qwen3).
+    pub q_norm: Option<Tensor>,
+    pub k_norm: Option<Tensor>,
+}
+
+impl LlamaAttention {
+    /// Attention block without biases or Q/K norms.
+    pub fn new(q_proj: Tensor, k_proj: Tensor, v_proj: Tensor, o_proj: Tensor) -> Self {
+        Self {
+            qkv_proj: None,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            q_norm: None,
+            k_norm: None,
+        }
+    }
 }
 
 /// SwiGLU feed-forward multilayer perceptron tensors (Gate, Up, Down).
@@ -71,6 +103,7 @@ impl<B: Backend> LlamaModel<B> {
         let dev = backend.device();
         let h = config.hidden_size;
         let head_dim = config.head_dim();
+        let q_dim = config.q_dim();
         let kv_dim = config.num_key_value_heads * head_dim;
         let inter = config.intermediate_size;
         let mut init = SyntheticInit::new(seed);
@@ -81,13 +114,12 @@ impl<B: Backend> LlamaModel<B> {
         for _ in 0..config.num_hidden_layers {
             layers.push(LlamaDecoderLayer {
                 input_layernorm: init.norm_weight(h, dev)?,
-                self_attn: LlamaAttention {
-                    qkv_proj: None,
-                    q_proj: init.linear(h, h, dev)?,
-                    k_proj: init.linear(kv_dim, h, dev)?,
-                    v_proj: init.linear(kv_dim, h, dev)?,
-                    o_proj: init.linear(h, h, dev)?,
-                },
+                self_attn: LlamaAttention::new(
+                    init.linear(q_dim, h, dev)?,
+                    init.linear(kv_dim, h, dev)?,
+                    init.linear(kv_dim, h, dev)?,
+                    init.linear(h, q_dim, dev)?,
+                ),
                 post_attention_layernorm: init.norm_weight(h, dev)?,
                 mlp: LlamaMlp {
                     gate_up_proj: None,
@@ -264,6 +296,7 @@ impl<B: Backend> LlamaModel<B> {
         let num_rows = batch.tokens.len();
         let h = self.config.hidden_size;
         let head_dim = self.config.head_dim();
+        let q_dim = self.config.q_dim();
         let num_q_heads = self.config.num_attention_heads;
         let num_kv_heads = self.config.num_key_value_heads;
         let max_pos = self.config.max_position_embeddings;
@@ -325,21 +358,37 @@ impl<B: Backend> LlamaModel<B> {
             // quantization, fewer parallel regions); for prefill-sized batches the separate
             // row views are faster (no column split, smaller GEMMs). Measured on an M4.
             let use_fused = num_rows < FUSED_MAX_ROWS;
-            let (mut q, mut k, v) = match layer.self_attn.qkv_proj.as_ref().filter(|_| use_fused) {
+            let attn = &layer.self_attn;
+            let (mut q, mut k, mut v) = match attn.qkv_proj.as_ref().filter(|_| use_fused) {
                 Some(qkv) => {
                     let fused = self.backend.linear(&normed, qkv)?;
                     let kv_dim = num_kv_heads * head_dim;
-                    split_columns(&fused, &[h, kv_dim, kv_dim], self.backend.device())?
+                    split_columns(&fused, &[q_dim, kv_dim, kv_dim], self.backend.device())?
                 }
                 None => (
-                    self.backend.linear(&normed, &layer.self_attn.q_proj)?,
-                    self.backend.linear(&normed, &layer.self_attn.k_proj)?,
-                    self.backend.linear(&normed, &layer.self_attn.v_proj)?,
+                    self.backend.linear(&normed, &attn.q_proj)?,
+                    self.backend.linear(&normed, &attn.k_proj)?,
+                    self.backend.linear(&normed, &attn.v_proj)?,
                 ),
             };
+            for (x, bias) in [(&mut q, &attn.q_bias), (&mut k, &attn.k_bias), (&mut v, &attn.v_bias)] {
+                if let Some(bias) = bias {
+                    add_row_bias(x, bias)?;
+                }
+            }
 
-            q = q.reshape(Shape::new(vec![num_rows, num_q_heads, head_dim]))?;
-            k = k.reshape(Shape::new(vec![num_rows, num_kv_heads, head_dim]))?;
+            // Per-head Q/K RMSNorm (Qwen3): each head is one row of a [rows * heads, head_dim] view.
+            let eps = self.config.rms_norm_eps;
+            let head_norm = |x: Tensor, heads: usize, w: &Option<Tensor>| -> Result<Tensor> {
+                let flat = x.reshape(Shape::new(vec![num_rows * heads, head_dim]))?;
+                let flat = match w {
+                    Some(w) => self.backend.rms_norm(&flat, w, eps)?,
+                    None => flat,
+                };
+                flat.reshape(Shape::new(vec![num_rows, heads, head_dim]))
+            };
+            q = head_norm(q, num_q_heads, &attn.q_norm)?;
+            k = head_norm(k, num_kv_heads, &attn.k_norm)?;
 
             // Rotary embeddings, each row at its own absolute position.
             self.backend
@@ -357,7 +406,7 @@ impl<B: Backend> LlamaModel<B> {
                 self.backend
                     .paged_attention(&q, k_cache, v_cache, batch.block_tables, &context_lens, scale)?;
 
-            let attn_flat = attn_out.reshape(Shape::new(vec![num_rows, h]))?;
+            let attn_flat = attn_out.reshape(Shape::new(vec![num_rows, q_dim]))?;
             let attn_proj = self.backend.linear(&attn_flat, &layer.self_attn.o_proj)?;
             add_inplace(&mut hidden, &attn_proj)?;
 
@@ -515,6 +564,25 @@ fn swiglu_fused(gu: &Tensor, inter: usize, dev: rllm_core::device::Device) -> Re
             }
         });
     Tensor::from_f32(&out, Shape::new(vec![rows, inter]), dev)
+}
+
+/// Adds a `[cols]` bias to every row of `x` (`[rows, cols]`).
+fn add_row_bias(x: &mut Tensor, bias: &Tensor) -> Result<()> {
+    let b = bias.as_f32_slice()?;
+    let x = x.as_mut_f32_slice()?;
+    if b.is_empty() || !x.len().is_multiple_of(b.len()) {
+        return Err(RllmError::BackendError(format!(
+            "bias of {} values does not divide {} outputs",
+            b.len(),
+            x.len()
+        )));
+    }
+    for row in x.chunks_exact_mut(b.len()) {
+        for (y, &b) in row.iter_mut().zip(b) {
+            *y += b;
+        }
+    }
+    Ok(())
 }
 
 fn add_inplace(dst: &mut Tensor, src: &Tensor) -> Result<()> {

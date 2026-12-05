@@ -34,7 +34,7 @@ flowchart TD
 
     subgraph ModelLayer ["Models (rllm-models)"]
         Weights["GGUF loader ✅ · Safetensors 📋"]
-        Llama["LLaMA-architecture decoder ✅ (GGUF)"]
+        Llama["LLaMA / Qwen2 / Qwen3 decoder ✅ (GGUF)"]
         Embed["BERT embedder ✅ (GGUF, WordPiece)"]
         Tok["Byte-level BPE tokenizer ✅ · chat templates ✅"]
     end

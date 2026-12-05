@@ -8,7 +8,7 @@
 A modular, multi-backend LLM inference engine and hybrid RAG platform written in Rust from the ground up.
 
 > [!WARNING]
-> **`rllm` is an early-stage prototype.** It can load and run small LLaMA-architecture GGUF chat models and BERT-architecture GGUF embedding models on the CPU or an Apple GPU (Metal), with outputs verified against llama.cpp, and answer questions over indexed documents with cited sources. On an Apple M4 its CPU prompt processing is 1.3–3.3x faster than llama.cpp's CPU backend at 512 tokens, decode is at parity with llama.cpp or ahead on both CPU and Metal across Q8_0 / Q4_K_M / Q4_0 (CPU 0.97–1.08x), and Metal prompt processing is 0.94–1.10x of llama.cpp's Metal backend. See [Known Issues & Limitations](#-known-issues--limitations). Do not use it for anything beyond experimentation and development.
+> **`rllm` is an early-stage prototype.** It can load and run small LLaMA-, Qwen2/2.5- and Qwen3-architecture GGUF chat models and BERT-architecture GGUF embedding models on the CPU or an Apple GPU (Metal), with outputs verified against llama.cpp, and answer questions over indexed documents with cited sources. On an Apple M4 its CPU prompt processing is 1.3–3.3x faster than llama.cpp's CPU backend at 512 tokens, decode is at parity with llama.cpp or ahead on both CPU and Metal across Q8_0 / Q4_K_M / Q4_0 (CPU 0.97–1.08x), and Metal prompt processing is 0.94–1.10x of llama.cpp's Metal backend. See [Known Issues & Limitations](#-known-issues--limitations). Do not use it for anything beyond experimentation and development.
 
 ---
 
@@ -38,12 +38,13 @@ Legend: ✅ implemented · 🟡 partial / prototype · ⛔ stub · 📋 planned 
 | LLaMA-architecture decoder (GQA, RoPE, SwiGLU, tied embeddings, LLaMA 3 RoPE frequency factors) | ✅ | Loads from GGUF. Greedy output matches llama.cpp token-for-token on SmolLM2-135M Q8_0 and Llama-3.2-1B Q4_0; in the other formats (F16, Q4_0, Q4_K_M, Q5_K_M) llama.cpp's greedy token is rllm's argmax or within a near-tie (teacher-forced tests), and perplexity is within 0.6%. |
 | BERT embedding models (bge, MiniLM) | ✅ | Loaded from GGUF with a WordPiece tokenizer; mean or `[CLS]` pooling. Embeddings match llama.cpp (cosine ≥ 0.999999) for bge-small-en-v1.5 and all-MiniLM-L6-v2. |
 | WordPiece tokenizer | ✅ | BERT basic tokenization (NFD, lower-casing, accent stripping, CJK splitting) and greedy longest-match. Matches `llama-tokenize` on a 23-case corpus. |
-| GGUF reader | ✅ | Typed metadata, memory-mapped tensor data, `general.alignment`; `LlamaModel::from_gguf` / `GgufBundle::load`. Architectures other than `llama` (e.g. `qwen2`, `gemma`) are not supported yet. |
+| GGUF reader | ✅ | Typed metadata, memory-mapped tensor data, `general.alignment`; `LlamaModel::from_gguf` / `GgufBundle::load`. Architectures: `llama`, `qwen2`, `qwen3` (others, e.g. `gemma`, `phi3`, are not supported yet). |
 | Safetensors loader | 📋 | |
 | Byte-level BPE tokenizer (from GGUF) | ✅ | Special tokens, `llama3` / `qwen2` / `smollm` / `gpt2` pre-tokenizers, streaming UTF-8 decode. Matches `llama-tokenize` on a 23-case corpus. SentencePiece (`tokenizer.ggml.model = llama`) is not supported yet. |
 | Chat templates | ✅ | The model's Jinja template rendered with minijinja; ChatML fallback. |
 | Legacy word-list tokenizer | 🟡 | Only used by synthetic test models. |
-| Mistral / Qwen / DeepSeek architectures | 📋 | |
+| Qwen2 / Qwen2.5 / Qwen3 (dense) architectures | ✅ | Q/K/V biases, per-head Q/K RMSNorm, head size independent of the hidden size, NeoX RoPE (Q/K weight rows reordered at load, so the kernels are unchanged). On Qwen2.5-0.5B and Qwen3-0.6B Q8_0, tokenizer and chat template match llama.cpp; perplexity is within 0.6% of llama.cpp on CPU and 0.02% on Metal; greedy output matches llama.cpp token-for-token on Metal, and on CPU llama.cpp's token is rllm's argmax or within 0.1 logits of it. |
+| Gemma / Phi / Mistral-native / DeepSeek architectures | 📋 | |
 
 ### Scheduler
 
@@ -86,7 +87,7 @@ The P0 correctness issues found in the initial review (stride-ignoring matmul on
 
 Remaining limitations:
 
-1. **Only LLaMA-architecture GGUF models with a byte-level BPE tokenizer load.** Qwen2 (attention biases, NeoX RoPE), Gemma, Phi, and SentencePiece tokenizers are not supported yet.
+1. **Only LLaMA, Qwen2/2.5 and Qwen3 (dense) GGUF models with a byte-level BPE tokenizer load.** Gemma, Phi, mixture-of-experts models (e.g. Qwen3-MoE), and SentencePiece tokenizers are not supported yet.
 2. **Performance gaps (Apple M4).** CPU: decode is ahead of llama.cpp's default settings (1B: 1.2–1.3x; F16 files 1.87x) and at parity with llama.cpp at its best thread count. CPU prompt processing is ahead (1B 128-token prompts 1.19x; 1.3–3.3x at 512 tokens and at long context). Metal: decode 0.98–1.07x at short context and 0.96–1.02x at 2k–8k context, prompt processing 0.94–0.97x on Llama-3.2-1B and 1.01–1.10x on SmolLM2, 8–64-token batches at 0.96–1.08x, and 2–8 sequences decoding together at 0.97–1.16x (`rllm bench --parallel`). No CUDA backend; Metal runs only on macOS. See [BENCHMARKS](docs/BENCHMARKS.md).
 3. **Q5_K weights are converted to Q8_0** (no native kernel yet), and BF16 files use 2× their size (F32).
 4. **Small models rarely write `[n]` citations.** SmolLM2-135M answers correctly from the sources but usually without citation markers; the response then carries a warning. Dense thresholds are calibrated only for bge-small-en-v1.5 and all-MiniLM-L6-v2. The reranker is lexical, not a neural cross-encoder.

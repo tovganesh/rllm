@@ -29,6 +29,10 @@ pub struct LlamaConfig {
     pub rope_theta: f32,
     /// Maximum context position index supported by the model.
     pub max_position_embeddings: usize,
+    /// Per-head dimension when it is not `hidden_size / num_attention_heads` (e.g. Qwen3,
+    /// whose 128-wide heads make the query projection wider than the hidden state).
+    #[serde(default)]
+    pub attention_head_dim: Option<usize>,
 }
 
 impl Default for LlamaConfig {
@@ -44,6 +48,7 @@ impl Default for LlamaConfig {
             rms_norm_eps: 1e-5,
             rope_theta: 500000.0,
             max_position_embeddings: 8192,
+            attention_head_dim: None,
         }
     }
 }
@@ -61,12 +66,21 @@ impl LlamaConfig {
             rms_norm_eps: 1e-5,
             rope_theta: 10000.0,
             max_position_embeddings: 2048,
+            attention_head_dim: None,
         }
     }
 
-    /// Dimension of each individual attention head ($d_{head} = \frac{d_{model}}{n_{heads}}$).
+    /// Dimension of each attention head: `attention_head_dim` if set, otherwise
+    /// $d_{head} = \frac{d_{model}}{n_{heads}}$.
     pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
+        self.attention_head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads)
+    }
+
+    /// Width of the query projection output (`num_attention_heads * head_dim`), which is
+    /// also the input width of the attention output projection.
+    pub fn q_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim()
     }
 
     /// Model architecture designed specifically to fit comfortably in a 4GB machine (iOS, Android, Raspberry Pi, Laptop).
@@ -85,6 +99,7 @@ impl LlamaConfig {
             rms_norm_eps: 1e-5,
             rope_theta: 500000.0,
             max_position_embeddings: 4096,
+            attention_head_dim: None,
         }
     }
 
@@ -101,6 +116,7 @@ impl LlamaConfig {
             rms_norm_eps: 1e-5,
             rope_theta: 500000.0,
             max_position_embeddings: 8192,
+            attention_head_dim: None,
         }
     }
 
@@ -112,7 +128,8 @@ impl LlamaConfig {
         let inter = self.intermediate_size;
 
         let embedding_params = self.vocab_size * h;
-        let attn_per_layer = (h * h) + 2 * (kv_dim * h) + (h * h);
+        let q_dim = self.q_dim();
+        let attn_per_layer = (q_dim * h) + 2 * (kv_dim * h) + (h * q_dim);
         let mlp_per_layer = 3 * (inter * h);
         let norms_per_layer = 2 * h;
         let layer_params = (attn_per_layer + mlp_per_layer + norms_per_layer) * self.num_hidden_layers;

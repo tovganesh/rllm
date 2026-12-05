@@ -1525,6 +1525,36 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
 template [[host_name("rms_norm")]] kernel decltype(rms_norm<float>) rms_norm<float>;
 template [[host_name("rms_norm_h")]] kernel decltype(rms_norm<half>) rms_norm<half>;
 
+// ── Q/K/V biases and per-head Q/K RMSNorm, in place on the fused QKV rows ──
+// One simdgroup per (head, row) over all `nq + 2 * nkv` heads. flags bit 0: add `bias`
+// (fused [q | k | v], indexed head * hd + i); bit 1: RMS-normalise the q and k heads with
+// `nw` ([q weights | k weights], hd each). hd is a multiple of 32, at most 128.
+kernel void qkv_prep(device float* x [[buffer(0)]], device const float* bias [[buffer(1)]],
+                     device const float* nw [[buffer(2)]], constant uint& nq [[buffer(3)]],
+                     constant uint& nkv [[buffer(4)]], constant uint& hd [[buffer(5)]],
+                     constant uint& stride [[buffer(6)]], constant uint& flags [[buffer(7)]],
+                     constant float& eps [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = tg.x, r = tg.y;
+    device float* v = x + (ulong)r * stride + head * hd;
+    const uint n = hd / 32;
+    float vals[4];
+    float ss = 0.0f;
+    for (uint j = 0; j < n; ++j) {
+        const uint i = lane + 32 * j;
+        float a = v[i];
+        if (flags & 1) a += bias[head * hd + i];
+        vals[j] = a;
+        ss += a * a;
+    }
+    if ((flags & 2) && head < nq + nkv) {
+        const float inv = rsqrt(simd_sum(ss) / float(hd) + eps);
+        device const float* w = nw + (head < nq ? 0 : hd);
+        for (uint j = 0; j < n; ++j) vals[j] *= inv * w[lane + 32 * j];
+    }
+    for (uint j = 0; j < n; ++j) v[lane + 32 * j] = vals[j];
+}
+
 // ── RoPE (adjacent pairs) on the first `heads` heads of each row (row stride in floats) ──
 kernel void rope(device float* x [[buffer(0)]], device const float* cos_t [[buffer(1)]],
                  device const float* sin_t [[buffer(2)]], device const uint* pos [[buffer(3)]],

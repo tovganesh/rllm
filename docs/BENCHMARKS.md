@@ -22,6 +22,40 @@ Checked against llama.cpp on SmolLM2-135M-Instruct (`crates/rllm-models/tests/re
 
 Exact token parity across engines is only expected where both use the same arithmetic. llama.cpp quantizes activations to Q8 for decode and small batches but uses F32 BLAS for batches of 32+ tokens, and its Metal backend never quantizes activations; rllm follows the CPU behaviour. Near-tied tokens can flip between these paths, so perplexity is the primary cross-engine check.
 
+### Qwen2.5 and Qwen3 (`qwen2` / `qwen3` architectures)
+
+Checked against llama.cpp on Qwen2.5-0.5B-Instruct and Qwen3-0.6B, both Q8_0 from Qwen's GGUF repositories (`other_architectures_match_llama_cpp` in `crates/rllm-models/tests/real_model.rs`, `other_architectures_match_llama_cpp_metal` in `crates/rllm-backend-metal/tests/real_model_metal.rs`):
+
+| Check | Qwen2.5-0.5B | Qwen3-0.6B |
+| :--- | :--- | :--- |
+| Tokenizer vs `llama-tokenize` (23 cases) | identical | identical |
+| Chat template vs llama-server `/apply-template` | identical | identical |
+| Perplexity, CPU (LICENSE, 16 × 128) | −0.57% (M4), +0.09% (x86 AVX2 via Rosetta) | −0.15% (M4), +0.22% (x86) |
+| Perplexity, Metal | −0.00% | +0.02% |
+| Greedy, Metal (4 prompts × 32 tokens) | identical | identical |
+| Greedy, CPU: largest gap between llama.cpp's token and rllm's argmax | 0.00 logits (M4), 0.04 (x86) | 0.05 (M4), 0.09 (x86) |
+
+Qwen3-0.6B has several continuations within 0.1 logits of each other (llama.cpp's own CPU and Metal backends pick different tokens on two of the four prompts), so its CPU greedy check is teacher-forced rather than exact.
+
+Throughput on the M4 (`bench_vs_llamacpp.py --reps 5`, 4 CPU threads):
+
+| model | device | test | llama.cpp t/s | rllm t/s | rllm / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: |
+| Qwen2.5-0.5B-Instruct-Q8_0 | cpu | pp128 | 1,005 | 1,212 | 1.21x |
+| Qwen2.5-0.5B-Instruct-Q8_0 | cpu | pp512 | 817 | 1,205 | 1.47x |
+| Qwen2.5-0.5B-Instruct-Q8_0 | cpu | tg128 | 129 | 127 | 0.99x |
+| Qwen3-0.6B-Q8_0 | cpu | pp128 | 720 | 705 | 0.98x |
+| Qwen3-0.6B-Q8_0 | cpu | pp512 | 459 | 716 | 1.56x |
+| Qwen3-0.6B-Q8_0 | cpu | tg128 | 102 | 130 | 1.27x |
+| Qwen2.5-0.5B-Instruct-Q8_0 | metal | pp128 | 3,718 | 3,742 | 1.01x |
+| Qwen2.5-0.5B-Instruct-Q8_0 | metal | pp512 | 4,021 | 4,093 | 1.02x |
+| Qwen2.5-0.5B-Instruct-Q8_0 | metal | tg128 | 157 | 156 | 0.99x |
+| Qwen3-0.6B-Q8_0 | metal | pp128 | 2,883 | 2,807 | 0.97x |
+| Qwen3-0.6B-Q8_0 | metal | pp512 | 3,022 | 2,652 | 0.88x |
+| Qwen3-0.6B-Q8_0 | metal | tg128 | 128 | 130 | 1.02x |
+
+Qwen3 on Metal at 512 tokens (0.88x) is the one gap; its 128-wide heads make prefill attention a larger share of the pass than in the other models.
+
 ### Head-to-head on an Apple M4 (latest)
 
 `python3 scripts/bench_vs_llamacpp.py --device {cpu,metal} <models>`: llama-bench (`-ngl 0` / `-ngl 99`) vs `rllm bench --model`, pp = one forward pass over N tokens, tg = per-token decode, 3 repetitions, 4 CPU threads. Ratios above 1.00x mean rllm is faster. Single runs vary by a few percent (llama.cpp's Metal tg128 on SmolLM2 ranged 283–347 tok/s across runs). The `.requant` Llama-3.2-1B files were made from the Q8_0 file with `llama-quantize --allow-requantize`; both engines load the same file.

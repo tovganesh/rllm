@@ -1,0 +1,9 @@
+{
+ "generator": "llama-perplexity -c 128 -ngl 0 on LICENSE",
+ "ctx": 128,
+ "text": "LICENSE",
+ "ppl": {
+  "Qwen2.5-0.5B-Instruct-Q8_0": 2.0384,
+  "Qwen3-0.6B-Q8_0": 10.5271
+ }
+}

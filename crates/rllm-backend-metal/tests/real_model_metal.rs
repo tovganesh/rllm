@@ -145,3 +145,46 @@ fn check_greedy(path: &std::path::Path, fixture_name: &str) {
         );
     }
 }
+
+/// Qwen2.5 / Qwen3 on Metal against llama.cpp's Metal backend: perplexity within 1% and
+/// greedy completions. Skipped when the files (see `other_architectures_match_llama_cpp`
+/// in `crates/rllm-models/tests/real_model.rs`) or a Metal device are absent.
+#[test]
+fn other_architectures_match_llama_cpp_metal() {
+    let fx = fixture("qwen_perplexity_metal.json");
+    let ctx = fx["ctx"].as_u64().unwrap() as usize;
+    let text = std::fs::read_to_string(root().join(fx["text"].as_str().unwrap())).unwrap();
+    for (name, prefix) in [("Qwen2.5-0.5B-Instruct-Q8_0", "qwen25"), ("Qwen3-0.6B-Q8_0", "qwen3")] {
+        let path = root().join(format!("models/{name}.gguf"));
+        if !path.exists() || !MetalLlama::is_available() {
+            eprintln!("skipping {name}: model file or Metal device missing");
+            continue;
+        }
+        let b = GgufBundle::load(
+            &path,
+            Arc::new(CpuBackend),
+            &LoadOptions {
+                max_context: Some(ctx),
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+        let gpu = MetalLlama::from_cpu_model(&b.model).unwrap();
+        let tokens = b.tokenizer.encode(&text, true, false);
+        let bos = if b.tokenizer.add_bos {
+            b.tokenizer.bos_token_id
+        } else {
+            None
+        };
+        let got = rllm_models::perplexity(&gpu, &tokens, ctx, bos).unwrap().ppl;
+        let expected = fx["ppl"][name].as_f64().unwrap();
+        let rel = (got - expected) / expected;
+        eprintln!(
+            "[{name}] Metal PPL rllm {got:.4} vs llama.cpp {expected:.4} ({:+.2}%)",
+            rel * 100.0
+        );
+        assert!(rel.abs() < 0.01, "[{name}] {got:.4} vs {expected:.4}");
+        drop(gpu);
+        check_greedy(&path, &format!("{prefix}_greedy_metal.json"));
+    }
+}
