@@ -44,6 +44,36 @@ pub fn has_vnni() -> bool {
     })
 }
 
+/// Whether the 512-bit VNNI tile kernels ([`super::x86_vnni`]'s `*_z`) are used: VNNI
+/// plus AVX-512BW, on AMD Zen 5 or later (CPUID family 0x1A+). Measured in same-binary
+/// A/Bs against the 256-bit kernels on 4-vCPU runners: Zen 5 (EPYC 9V45) +8-21% on
+/// prompts and +16-22% on decode; Zen 4 (EPYC 9V74, 512-bit ops split in two) -12% on
+/// Q4_0 / Q4_K prompts; Intel Xeon 6975P -2 to -7%. `RLLM_VNNI512=1` / `RLLM_VNNI256=1`
+/// force them on / off.
+pub fn has_vnni512() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if !has_vnni() || !std::arch::is_x86_feature_detected!("avx512bw") || std::env::var_os("RLLM_VNNI256").is_some()
+        {
+            return false;
+        }
+        std::env::var_os("RLLM_VNNI512").is_some() || amd_family() >= Some(0x1A)
+    })
+}
+
+/// The CPU family (base + extended) on AMD CPUs, `None` on other vendors.
+fn amd_family() -> Option<u32> {
+    // SAFETY: CPUID is available on every x86_64 CPU. (`__cpuid` is a safe function in
+    // newer Rust versions than the minimum supported one, hence the allow.)
+    #[allow(unused_unsafe)]
+    let (vendor, sig) = unsafe { (__cpuid(0), __cpuid(1).eax) };
+    let name: Vec<u8> = [vendor.ebx, vendor.edx, vendor.ecx]
+        .iter()
+        .flat_map(|r| r.to_le_bytes())
+        .collect();
+    (name == b"AuthenticAMD").then(|| ((sig >> 8) & 0xF) + ((sig >> 20) & 0xFF))
+}
+
 #[inline(always)]
 unsafe fn f16_at(p: *const u8) -> f32 {
     let bits = u16::from_le_bytes([*p, *p.add(1)]);

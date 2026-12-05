@@ -228,6 +228,23 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**x86_64 512-bit VNNI kernels on Zen 5 (PR #37)**
+
+PR #37 adds 512-bit versions of the VNNI tile kernels (`*_z` in `ops/x86_vnni.rs`) that do two 4-byte chunks per `vpdpbusd`.
+- **Weights.** Chunks t and t + 1 of a tile are adjacent, so one 512-bit load holds both. One `vpermd` per load, shared by all activation rows of the tile, interleaves them so that lanes 2r and 2r + 1 are row r's two chunks.
+- **Activations.** The eight matching bytes load with a single memory `vpbroadcastq`. Lane pairs are added once per block or sub-block.
+- **First attempt.** A first version kept the weight lanes and spread the activations over the two halves with a `vpermd` per activation row instead. It was 14–22% slower than the 256-bit kernels on Q4 prompts, because that shuffle runs on one port.
+
+Same-binary A/B, 256-bit (`RLLM_VNNI256=1`) against 512-bit (`RLLM_VNNI512=1`) kernels:
+
+| CPU | prompts (pp128) | decode (tg64) |
+| --- | ---: | ---: |
+| AMD EPYC 9V45 (Zen 5) | **+8% to +21%** | **+16% to +22%** |
+| AMD EPYC 9V74 (Zen 4) | −11% to −12% (Q4_0 / Q4_K), ±2% (Q8_0) | −3% to +9% |
+| Intel Xeon 6975P | −2% to −7% | −5% to +10% |
+
+Zen 5 executes 512-bit operations at full width, while Zen 4 splits each into two 256-bit halves. The 512-bit kernels are therefore used only on AMD CPUs of family 0x1A (Zen 5) and later, read from CPUID. `RLLM_VNNI512=1` and `RLLM_VNNI256=1` force them on or off. On the Zen 5 runner the AVX-512 kernels as a whole (AVX2 → VNNI 512) gave prompts +21% to +49% and decode +1% to +34%.
+
 **x86_64 AVX-512 VNNI tile kernels (PR #36)**
 
 On runners with AVX-512 (AMD EPYC 9V74 when its flags are exposed, Intel Xeon 6900-series), llama.cpp pulled ahead (0.54–1.05x). PR #36 adds `vpdpbusd` versions of the four 8-row tile kernels (`ops/x86_vnni.rs`), selected at run time when `avx512f`, `avx512vl` and `avx512vnni` are present; `RLLM_NO_VNNI=1` forces the AVX2 kernels.

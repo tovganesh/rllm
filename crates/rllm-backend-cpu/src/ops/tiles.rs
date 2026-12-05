@@ -273,12 +273,17 @@ fn tile<const R: usize>(dtype: DType, grp: &[u8], a: &Acts, i: usize, nb: usize,
     use super::x86;
     let rows: [usize; R] = std::array::from_fn(|r| i + r);
     let mut res = [[0f32; GROUP]; R];
-    // SAFETY: AVX2 checked by `linear`, VNNI by `has_vnni`; the kernels assert their
+    // SAFETY: AVX2 checked by `linear`, VNNI by `has_vnni` / `has_vnni512`; the kernels assert their
     // slice bounds.
     unsafe {
         use super::x86_vnni as vnni;
         let v = x86::has_vnni();
+        let z = x86::has_vnni512();
         match (dtype, a) {
+            (DType::Q8_0x8, Acts::Q8(a)) if z => vnni::tile_q8_0x8_z::<R>(grp, a, rows, nb, &mut res),
+            (DType::Q4_0x8, Acts::Q8(a)) if z => vnni::tile_q4_0x8_z::<R>(grp, a, rows, nb, &mut res),
+            (DType::Q4_Kx8, Acts::K(a)) if z => vnni::tile_q4_kx8_z::<R>(grp, a, rows, nb, &mut res),
+            (DType::Q6_Kx8, Acts::K(a)) if z => vnni::tile_q6_kx8_z::<R>(grp, a, rows, nb, &mut res),
             (DType::Q8_0x8, Acts::Q8(a)) if v => vnni::tile_q8_0x8::<R>(grp, a, rows, nb, &mut res),
             (DType::Q4_0x8, Acts::Q8(a)) if v => vnni::tile_q4_0x8::<R>(grp, a, rows, nb, &mut res),
             (DType::Q4_Kx8, Acts::K(a)) if v => vnni::tile_q4_kx8::<R>(grp, a, rows, nb, &mut res),
