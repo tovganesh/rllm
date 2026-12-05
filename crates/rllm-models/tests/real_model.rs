@@ -144,25 +144,32 @@ fn tokenizer_matches_llama_cpp() {
     );
 }
 
-/// On aarch64 rllm's greedy completions equal llama.cpp's exactly (the SDOT kernels sum
-/// in the same order). Elsewhere the portable kernels round differently and a near-tie
-/// can flip a token, so llama.cpp's completion is fed through the same single-token decode
-/// path and its token must be within 0.25 logits of rllm's argmax at every step (as in
-/// `check_teacher_forced`; kernel bugs move logits by whole units).
-fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str) {
+/// With `exact` on aarch64, rllm's greedy completions must equal llama.cpp's (the SDOT
+/// kernels sum in the same order). Otherwise — other targets, where the portable kernels
+/// round differently, or models with many near-ties (Qwen3-0.6B has several within 0.1
+/// logits, which flip with the KV cache precision) — llama.cpp's completion is fed through
+/// the same single-token decode path and its token must be within 0.25 logits of rllm's
+/// argmax at every step (as in `check_teacher_forced`; kernel bugs move logits by whole
+/// units).
+fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str, exact: bool) {
     let fx = fixture(fixture_name);
     for case in fx["cases"].as_array().unwrap() {
         let prompt = case["prompt"].as_str().unwrap();
         let expected = case["completion"].as_str().unwrap();
         let max_tokens = case["max_tokens"].as_u64().unwrap() as usize;
         let ids = b.tokenizer.encode(prompt, true, true);
-        if cfg!(target_arch = "aarch64") {
+        if exact && cfg!(target_arch = "aarch64") {
             let (out, _) = greedy(&b.model, &ids, max_tokens, &b.tokenizer.stop_token_ids, None);
             let text = b.tokenizer.decode(&out, true);
             assert_eq!(text, expected, "[{fixture_name}] greedy completion of {prompt:?}");
         } else {
-            let completion = b.tokenizer.encode(expected, false, false);
+            // Special tokens in the completion (e.g. Qwen3's `<think>`) are single tokens.
+            let completion = b.tokenizer.encode(expected, false, true);
             let (_, gap) = greedy(&b.model, &ids, max_tokens, &[], Some(&completion));
+            eprintln!(
+                "[{fixture_name}] {:?}: largest gap {gap:.4} logits",
+                &prompt[..prompt.len().min(24)]
+            );
             assert!(
                 gap <= 0.25,
                 "[{fixture_name}] {prompt:?}: llama.cpp token {gap:.4} logits below rllm's argmax"
@@ -174,7 +181,7 @@ fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str) {
 #[test]
 fn greedy_generation_matches_llama_cpp() {
     let Some(b) = bundle() else { return };
-    check_greedy(b, "smollm2_greedy.json");
+    check_greedy(b, "smollm2_greedy.json", true);
 }
 
 /// Teacher-forced check: run llama.cpp's completion through rllm in one prefill and
@@ -195,7 +202,7 @@ fn check_teacher_forced(b: &GgufBundle<CpuBackend>, fixture_name: &str, tol: f32
     let mut worst = 0f32;
     for case in fx["cases"].as_array().unwrap() {
         let prompt = b.tokenizer.encode(case["prompt"].as_str().unwrap(), true, true);
-        let completion = b.tokenizer.encode(case["completion"].as_str().unwrap(), false, false);
+        let completion = b.tokenizer.encode(case["completion"].as_str().unwrap(), false, true);
         let mut all = prompt.clone();
         all.extend_from_slice(&completion);
         let n = all.len();
@@ -388,4 +395,95 @@ fn llama32_tokenizer_matches_llama_cpp() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Non-Llama architectures (`qwen2`, `qwen3`) against llama.cpp: tokenizer, chat template,
+/// greedy completions (CPU) and perplexity. Each model is skipped when its file is absent:
+///
+/// ```text
+/// curl -L -o models/Qwen2.5-0.5B-Instruct-Q8_0.gguf \
+///   https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf
+/// curl -L -o models/Qwen3-0.6B-Q8_0.gguf \
+///   https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+/// ```
+#[test]
+fn other_architectures_match_llama_cpp() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ppl = fixture("qwen_perplexity.json");
+    let ctx = ppl["ctx"].as_u64().unwrap() as usize;
+    let text = std::fs::read_to_string(root.join(ppl["text"].as_str().unwrap())).unwrap();
+    for (name, prefix) in [("Qwen2.5-0.5B-Instruct-Q8_0", "qwen25"), ("Qwen3-0.6B-Q8_0", "qwen3")] {
+        let path = root.join(format!("models/{name}.gguf"));
+        if !path.exists() {
+            eprintln!("skipping {name}: {} not found", path.display());
+            continue;
+        }
+        let b = GgufBundle::load(
+            &path,
+            Arc::new(CpuBackend),
+            &LoadOptions {
+                max_context: Some(1024),
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+
+        for case in fixture(&format!("{prefix}_tokenizer.json"))["cases"]
+            .as_array()
+            .unwrap()
+        {
+            let text = case["text"].as_str().unwrap();
+            let expected: Vec<u32> = case["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            assert_eq!(
+                b.tokenizer.encode(text, true, true),
+                expected,
+                "[{name}] tokens of {text:?}"
+            );
+        }
+
+        // The chat case of the greedy fixture is llama.cpp's rendering of this message.
+        let greedy_fx = fixture(&format!("{prefix}_greedy.json"));
+        let chat_prompt = greedy_fx["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["prompt"].as_str().unwrap())
+            .find(|p| p.starts_with("<|im_start|>"))
+            .unwrap();
+        let msg = ChatMessage::new("user", "What is the boiling point of water at sea level?");
+        assert_eq!(
+            b.chat_template.render(&[msg], true).unwrap(),
+            chat_prompt,
+            "[{name}] chat template"
+        );
+        assert!(b
+            .tokenizer
+            .stop_token_ids
+            .contains(&b.tokenizer.token_id("<|im_end|>").unwrap()));
+
+        check_greedy(&b, &format!("{prefix}_greedy.json"), false);
+
+        let tokens = b.tokenizer.encode(&text, true, false);
+        let bos = if b.tokenizer.add_bos {
+            b.tokenizer.bos_token_id
+        } else {
+            None
+        };
+        let got = rllm_models::perplexity(&b.model, &tokens, ctx, bos).unwrap().ppl;
+        let expected = ppl["ppl"][name].as_f64().unwrap();
+        let rel = (got - expected) / expected;
+        eprintln!(
+            "[{name}] PPL rllm {got:.4} vs llama.cpp {expected:.4} ({:+.2}%)",
+            rel * 100.0
+        );
+        assert!(
+            rel.abs() < 0.01,
+            "[{name}] perplexity {got:.4} vs llama.cpp {expected:.4}"
+        );
+    }
 }

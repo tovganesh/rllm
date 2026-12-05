@@ -24,11 +24,45 @@ fn config() -> LlamaConfig {
         rms_norm_eps: 1e-5,
         rope_theta: 10000.0,
         max_position_embeddings: 128,
+        attention_head_dim: None,
     }
 }
 
 fn model() -> LlamaModel<CpuBackend> {
     LlamaModel::new_seeded(config(), Arc::new(CpuBackend), 42).unwrap()
+}
+
+/// Deterministic values in `[-scale, scale)` (independent of the engine's initializer).
+fn seeded(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+/// Qwen-style attention: 16-wide heads (query width 64 > hidden 32), Q/K/V biases and
+/// per-head Q/K RMSNorms.
+fn qwen_model() -> LlamaModel<CpuBackend> {
+    let cfg = LlamaConfig {
+        attention_head_dim: Some(16),
+        ..config()
+    };
+    let (q_dim, kv_dim, hd) = (cfg.q_dim(), cfg.num_key_value_heads * 16, 16);
+    let mut m = LlamaModel::new_seeded(cfg, Arc::new(CpuBackend), 7).unwrap();
+    let vec = |v: Vec<f32>| Some(Tensor::from_f32(&v, Shape::new(vec![v.len()]), Device::Cpu).unwrap());
+    for (i, layer) in m.layers.iter_mut().enumerate() {
+        let a = &mut layer.self_attn;
+        let seed = 100 * i as u64;
+        a.q_bias = vec(seeded(q_dim, seed + 1, 0.5));
+        a.k_bias = vec(seeded(kv_dim, seed + 2, 0.5));
+        a.v_bias = vec(seeded(kv_dim, seed + 3, 0.5));
+        a.q_norm = vec(seeded(hd, seed + 4, 0.5).iter().map(|v| 1.0 + v).collect());
+        a.k_norm = vec(seeded(hd, seed + 5, 0.5).iter().map(|v| 1.0 + v).collect());
+    }
+    m
 }
 
 // ───────────────────────────── naive reference ─────────────────────────────
@@ -68,9 +102,23 @@ fn rope(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
 /// Logits for every position of `tokens`, computed without any caching.
 fn reference_logits(m: &LlamaModel<CpuBackend>, tokens: &[u32]) -> Vec<Vec<f32>> {
     let c = &m.config;
-    let (h, hd) = (c.hidden_size, c.head_dim());
+    let (h, hd, q_dim) = (c.hidden_size, c.head_dim(), c.q_dim());
     let (nq, nkv) = (c.num_attention_heads, c.num_key_value_heads);
     let kv_dim = nkv * hd;
+    let opt = |t: &Option<Tensor>| t.as_ref().map(f32s);
+    let add = |x: &mut [f32], b: &Option<Vec<f32>>| {
+        if let Some(b) = b {
+            x.iter_mut().zip(b).for_each(|(x, b)| *x += b);
+        }
+    };
+    let head_norm = |x: &mut Vec<f32>, w: &Option<Vec<f32>>| {
+        if let Some(w) = w {
+            *x = x
+                .chunks(hd)
+                .flat_map(|head| rms_norm(head, w, c.rms_norm_eps))
+                .collect();
+        }
+    };
     let embed = f32s(&m.embed_tokens);
 
     let mut x: Vec<Vec<f32>> = tokens
@@ -92,22 +140,32 @@ fn reference_logits(m: &LlamaModel<CpuBackend>, tokens: &[u32]) -> Vec<Vec<f32>>
             f32s(&layer.mlp.down_proj),
         );
 
+        let a = &layer.self_attn;
+        let (bq, bk, bv) = (opt(&a.q_bias), opt(&a.k_bias), opt(&a.v_bias));
+        let (nq_w, nk_w) = (opt(&a.q_norm), opt(&a.k_norm));
+
         let mut qs = Vec::new();
         let mut ks = Vec::new();
         let mut vs = Vec::new();
         for (t, xt) in x.iter().enumerate() {
             let xn = rms_norm(xt, &ln1, c.rms_norm_eps);
-            let mut q = linear(&wq, &xn, h);
+            let mut q = linear(&wq, &xn, q_dim);
             let mut k = linear(&wk, &xn, kv_dim);
+            let mut v = linear(&wv, &xn, kv_dim);
+            add(&mut q, &bq);
+            add(&mut k, &bk);
+            add(&mut v, &bv);
+            head_norm(&mut q, &nq_w);
+            head_norm(&mut k, &nk_w);
             rope(&mut q, hd, t, c.rope_theta);
             rope(&mut k, hd, t, c.rope_theta);
             qs.push(q);
             ks.push(k);
-            vs.push(linear(&wv, &xn, kv_dim));
+            vs.push(v);
         }
 
         for t in 0..x.len() {
-            let mut attn = vec![0.0f32; h];
+            let mut attn = vec![0.0f32; q_dim];
             for head in 0..nq {
                 let kvh = head / (nq / nkv);
                 let q = &qs[t][head * hd..(head + 1) * hd];
@@ -193,8 +251,18 @@ const TOKENS: [u32; 11] = [5, 17, 3, 42, 8, 8, 61, 0, 29, 13, 50];
 
 #[test]
 fn prefill_matches_reference_at_every_position() {
-    let m = model();
-    let expected = reference_logits(&m, &TOKENS);
+    check_prefill(&model());
+}
+
+#[test]
+fn qwen_style_attention_matches_reference() {
+    let m = qwen_model();
+    check_prefill(&m);
+    check_prefill_then_decode(&m);
+}
+
+fn check_prefill(m: &LlamaModel<CpuBackend>) {
+    let expected = reference_logits(m, &TOKENS);
 
     let block_size = 4;
     // Deliberately scrambled, non-contiguous physical blocks.
@@ -202,7 +270,7 @@ fn prefill_matches_reference_at_every_position() {
         block_size,
         block_ids: vec![6, 1, 4],
     };
-    let mut c = cache(&m, 8, block_size);
+    let mut c = cache(m, 8, block_size);
     let positions: Vec<usize> = (0..TOKENS.len()).collect();
     let tables = vec![table; TOKENS.len()];
     let all_rows: Vec<usize> = (0..TOKENS.len()).collect();
@@ -227,14 +295,17 @@ fn prefill_matches_reference_at_every_position() {
 
 #[test]
 fn prefill_then_decode_matches_reference() {
-    let m = model();
-    let expected = reference_logits(&m, &TOKENS);
+    check_prefill_then_decode(&model());
+}
+
+fn check_prefill_then_decode(m: &LlamaModel<CpuBackend>) {
+    let expected = reference_logits(m, &TOKENS);
     let block_size = 4;
     let table = BlockTable {
         block_size,
         block_ids: vec![2, 7, 0],
     };
-    let mut c = cache(&m, 8, block_size);
+    let mut c = cache(m, 8, block_size);
 
     // Prefill the first 5 tokens, asking only for the last row's logits.
     let prompt = 5;

@@ -59,6 +59,10 @@ pub struct BpeTokenizer {
     tokens: Vec<String>,
     token_to_id: HashMap<String, u32>,
     is_special: Vec<bool>,
+    /// Control tokens (`<|im_end|>`, `<|eot_id|>`, ...): the subset of special tokens that
+    /// decoding with `skip_special` omits. User-defined tokens (e.g. Qwen3's `<think>`)
+    /// are kept, as in llama.cpp's detokenizer.
+    is_control: Vec<bool>,
     /// Special token strings sorted longest-first for greedy matching.
     specials_by_len: Vec<(String, u32)>,
     merges: HashMap<(u32, u32), (u32, u32)>, // (left, right) -> (rank, merged id)
@@ -159,6 +163,9 @@ impl BpeTokenizer {
                 )
             })
             .collect();
+        let is_control: Vec<bool> = (0..tokens.len())
+            .map(|i| types.get(i) == Some(&token_type::CONTROL))
+            .collect();
         let mut specials_by_len: Vec<(String, u32)> = tokens
             .iter()
             .enumerate()
@@ -201,6 +208,7 @@ impl BpeTokenizer {
             tokens,
             token_to_id,
             is_special,
+            is_control,
             specials_by_len,
             merges,
             pre_regexes,
@@ -365,12 +373,18 @@ impl BpeTokenizer {
         self.is_special.get(id as usize).copied().unwrap_or(false)
     }
 
-    /// Decodes token IDs to text. With `skip_special`, special tokens are omitted.
+    /// Whether a token is a control token (omitted by `decode(.., skip_special = true)`).
+    pub fn is_control(&self, id: u32) -> bool {
+        self.is_control.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// Decodes token IDs to text. With `skip_special`, control tokens are omitted
+    /// (user-defined special tokens such as `<think>` are kept, as in llama.cpp).
     /// Invalid UTF-8 sequences are replaced with U+FFFD.
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            if skip_special && self.is_special(id) {
+            if skip_special && self.is_control(id) {
                 continue;
             }
             bytes.extend(self.token_bytes(id));
@@ -388,7 +402,7 @@ pub struct StreamDecoder {
 impl StreamDecoder {
     /// Adds one token and returns any newly completed text.
     pub fn push(&mut self, tok: &BpeTokenizer, id: u32, skip_special: bool) -> String {
-        if skip_special && tok.is_special(id) {
+        if skip_special && tok.is_control(id) {
             return String::new();
         }
         self.pending.extend(tok.token_bytes(id));

@@ -48,16 +48,20 @@ jobs:
         id: models
         with:
           path: models
-          key: models-v1
+          key: models-v2
+          restore-keys: models-
       - name: Download models
         if: steps.models.outputs.cache-hit != 'true'
         run: |
           mkdir -p models
           hf=https://huggingface.co
-          curl -sSfL -o models/SmolLM2-135M-Instruct-Q8_0.gguf $hf/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf
-          curl -sSfL -o models/Llama-3.2-1B-Instruct-Q8_0.gguf $hf/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf
-          curl -sSfL -o models/bge-small-en-v1.5-q8_0.gguf $hf/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf
-          curl -sSfL -o models/all-MiniLM-L6-v2-Q8_0.gguf $hf/second-state/All-MiniLM-L6-v2-Embedding-GGUF/resolve/main/all-MiniLM-L6-v2-Q8_0.gguf
+          get() { [ -f "models/$1" ] || curl -sSfL -o "models/$1" "$hf/$2"; }
+          get SmolLM2-135M-Instruct-Q8_0.gguf bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf
+          get Llama-3.2-1B-Instruct-Q8_0.gguf bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf
+          get bge-small-en-v1.5-q8_0.gguf CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf
+          get all-MiniLM-L6-v2-Q8_0.gguf second-state/All-MiniLM-L6-v2-Embedding-GGUF/resolve/main/all-MiniLM-L6-v2-Q8_0.gguf
+          get Qwen2.5-0.5B-Instruct-Q8_0.gguf Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf
+          get Qwen3-0.6B-Q8_0.gguf Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
       - name: Requantize
         run: |
           q=llama.cpp/build/bin/llama-quantize
@@ -81,7 +85,8 @@ jobs:
             echo
             python3 scripts/bench_vs_llamacpp.py --device cpu --reps 3 --threads "$(nproc)" \
               models/SmolLM2-135M-Instruct-Q8_0.gguf models/SmolLM2-135M-Instruct-Q4_K_M.requant.gguf models/SmolLM2-135M-Instruct-Q4_0.requant.gguf \
-              models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf
+              models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf \
+              models/Qwen2.5-0.5B-Instruct-Q8_0.gguf models/Qwen3-0.6B-Q8_0.gguf
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # Same-VM A/B against the base branch: runner CPUs differ between runs, so changes
       # are only comparable within one job.

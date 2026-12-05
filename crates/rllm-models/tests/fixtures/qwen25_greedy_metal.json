@@ -1,0 +1,30 @@
+{
+ "model": "Qwen2.5-0.5B-Instruct-Q8_0.gguf",
+ "generator": "llama-completion greedy (--temp 0 --top-k 1 -ngl 99), -n 32",
+ "cases": [
+  {
+   "prompt": "The capital of France is",
+   "max_tokens": 32,
+   "completion": " Paris. It is the largest city in Europe and the second largest in the world. It is located in the center of the French Alps, in the south of",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "max_tokens": 32,
+   "completion": "    if n <= 1:\n        return n\n    else:\n        return fibonacci(n-1) + fibonacci(n-2)\n\ndef sum_fibonacci",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "Rust is a systems programming language that",
+   "max_tokens": 32,
+   "completion": " is designed to be efficient and safe. It is often used in the development of high-performance applications, such as games, web applications, and scientific computing. In",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is the boiling point of water at sea level?<|im_end|>\n<|im_start|>assistant\n",
+   "max_tokens": 32,
+   "completion": "The boiling point of water at sea level is 100 degrees Celsius (212 degrees Fahrenheit). This is the standard temperature at which water boils,",
+   "stopped_on_eos": false
+  }
+ ]
+}

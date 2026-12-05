@@ -59,6 +59,10 @@ struct Weight {
 struct Layer {
     attn_norm: Buffer,
     qkv: Vec<Weight>,
+    /// Fused `[q | k | v]` biases (zeros where a part has none), if any part has one.
+    qkv_bias: Option<Buffer>,
+    /// `[q_norm | k_norm]` per-head RMSNorm weights (Qwen3).
+    qk_norm: Option<Buffer>,
     o: Weight,
     ffn_norm: Buffer,
     gate_up: Vec<Weight>,
@@ -326,6 +330,7 @@ impl MetalLlama {
             "rms_norm",
             "rms_norm_h",
             "rope",
+            "qkv_prep",
             "swiglu",
             "swiglu_h",
             "swiglu_i",
@@ -511,11 +516,41 @@ impl MetalLlama {
             upload(&model.lm_head)?
         };
         let mut layers = Vec::with_capacity(model.layers.len());
+        let (q_dim, kv_dim) = (c.q_dim(), c.num_key_value_heads * hd);
         for l in &model.layers {
             let (gate_up, gu_interleaved) = upload_gate_up(&l.mlp.gate_proj, &l.mlp.up_proj)?;
+            let a = &l.self_attn;
+            let qkv_bias = if a.q_bias.is_some() || a.k_bias.is_some() || a.v_bias.is_some() {
+                let mut fused = vec![0f32; q_dim + 2 * kv_dim];
+                for (bias, off, len) in [
+                    (&a.q_bias, 0, q_dim),
+                    (&a.k_bias, q_dim, kv_dim),
+                    (&a.v_bias, q_dim + kv_dim, kv_dim),
+                ] {
+                    if let Some(b) = bias {
+                        fused[off..off + len].copy_from_slice(b.as_f32_slice()?);
+                    }
+                }
+                Some(new_buffer_with(&device, as_bytes(&fused)))
+            } else {
+                None
+            };
+            let qk_norm = match (&a.q_norm, &a.k_norm) {
+                (None, None) => None,
+                (q, k) => {
+                    let ones = vec![1f32; hd];
+                    let mut w = Vec::with_capacity(2 * hd);
+                    for n in [q, k] {
+                        w.extend_from_slice(n.as_ref().map(|t| t.as_f32_slice()).transpose()?.unwrap_or(&ones));
+                    }
+                    Some(new_buffer_with(&device, as_bytes(&w)))
+                }
+            };
             layers.push(Layer {
                 attn_norm: vec_buf(&l.input_layernorm)?,
-                qkv: upload_concat(&[&l.self_attn.q_proj, &l.self_attn.k_proj, &l.self_attn.v_proj])?,
+                qkv: upload_concat(&[&a.q_proj, &a.k_proj, &a.v_proj])?,
+                qkv_bias,
+                qk_norm,
                 o: upload(&l.self_attn.o_proj)?,
                 ffn_norm: vec_buf(&l.post_attention_layernorm)?,
                 gate_up,
@@ -1068,8 +1103,9 @@ impl LanguageModel for MetalLlama {
         let r = batch.logits_rows.len();
         let (h, inter, hd) = (c.hidden_size, c.intermediate_size, c.head_dim());
         let (nq, nkv) = (c.num_attention_heads, c.num_key_value_heads);
+        let q_dim = c.q_dim();
         let kv_dim = nkv * hd;
-        let qkv_dim = h + 2 * kv_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
 
         // Flatten block tables, sharing one copy between consecutive rows of a sequence.
         let mut tables: Vec<u32> = Vec::new();
@@ -1131,14 +1167,17 @@ impl LanguageModel for MetalLlama {
                 ("qkv", (rows + ATTN_TILE_ROWS) * qkv_dim),
                 ("tiles", rows * 2),
                 ("singles", rows),
-                ("attn", rows * h),
+                ("attn", rows * q_dim),
                 ("gu", rows * 2 * inter),
                 ("act", rows * inter),
                 ("final", lrows * h),
                 // Half-precision copy of a linear layer's input (prefill GEMM).
                 // At least SMALL_BATCH_READ_ROWS rows: the small-batch GEMM reads whole 8-row
                 // fragments (rows past the batch only feed discarded outputs).
-                ("xh", rows.max(lrows).max(SMALL_BATCH_READ_ROWS) * h.max(inter) / 2 + 4),
+                (
+                    "xh",
+                    rows.max(lrows).max(SMALL_BATCH_READ_ROWS) * h.max(inter).max(q_dim) / 2 + 4,
+                ),
                 ("logits", lrows * c.vocab_size),
             ] {
                 sc.bufs.insert(name, f(len));
@@ -1211,6 +1250,27 @@ impl LanguageModel for MetalLlama {
                 // attention -> output projection accumulated into the residual stream.
                 let ready = self.rms_for(&e, b("hidden"), &layer.attn_norm, b("normed"), b("xh"), n, &layer.qkv);
                 self.linear_segments(&e, &layer.qkv, b("normed"), b("xh"), b("qkv"), n, false, ready);
+                if layer.qkv_bias.is_some() || layer.qk_norm.is_some() {
+                    let flags = u32::from(layer.qkv_bias.is_some()) | (u32::from(layer.qk_norm.is_some()) << 1);
+                    // Unused buffers are bound to a valid placeholder.
+                    let placeholder = &self.final_norm;
+                    e.groups(
+                        self.pipeline("qkv_prep"),
+                        &[
+                            Arg::B(b("qkv")),
+                            Arg::B(layer.qkv_bias.as_ref().unwrap_or(placeholder)),
+                            Arg::B(layer.qk_norm.as_ref().unwrap_or(placeholder)),
+                            Arg::U(nq as u32),
+                            Arg::U(nkv as u32),
+                            Arg::U(hd as u32),
+                            Arg::U(qkv_dim as u32),
+                            Arg::U(flags),
+                            Arg::F(c.rms_norm_eps),
+                        ],
+                        ((nq + 2 * nkv) as u64, n as u64, 1),
+                        32,
+                    );
+                }
                 e.threads(
                     self.pipeline("rope"),
                     &[
@@ -1228,8 +1288,8 @@ impl LanguageModel for MetalLlama {
                     self.pipeline(&format!("kv_write_{}", self.kv_type)),
                     &[
                         Arg::B(b("qkv")),
-                        Arg::U(h as u32),
-                        Arg::U((h + kv_dim) as u32),
+                        Arg::U(q_dim as u32),
+                        Arg::U((q_dim + kv_dim) as u32),
                         Arg::U(qkv_dim as u32),
                         Arg::B(kc),
                         Arg::B(vc),

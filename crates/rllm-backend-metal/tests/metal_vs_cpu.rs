@@ -27,6 +27,7 @@ fn config() -> LlamaConfig {
         rms_norm_eps: 1e-5,
         rope_theta: 10000.0,
         max_position_embeddings: 256,
+        attention_head_dim: None,
     }
 }
 
@@ -137,16 +138,25 @@ fn check(dtype: DType, tol: f32, prefill_tol: f32) {
 
 /// As [`check`], with both executors using a `kv` KV cache.
 fn check_kv(dtype: DType, kv: DType, tol: f32, prefill_tol: f32) {
-    let model = |dtype| {
-        let mut m = model(dtype);
-        m.kv_dtype = kv;
-        m
-    };
+    check_model(
+        &|| {
+            let mut m = model(dtype);
+            m.kv_dtype = kv;
+            m
+        },
+        &format!("{dtype:?}"),
+        tol,
+        prefill_tol,
+    );
+}
+
+/// The comparison of [`check`] for models built by `model` (called once per reference).
+fn check_model(model: &dyn Fn() -> LlamaModel<CpuBackend>, dtype: &str, tol: f32, prefill_tol: f32) {
     if !MetalLlama::is_available() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let cpu = model(dtype);
+    let cpu = model();
     let gpu = MetalLlama::from_cpu_model(&cpu).unwrap();
     let block = 16;
     cpu.init_kv_cache(12, block).unwrap();
@@ -178,7 +188,7 @@ fn check_kv(dtype: DType, kv: DType, tol: f32, prefill_tol: f32) {
         &gpu.forward_cached(&batch).unwrap(),
         &cpu.forward_cached(&batch).unwrap(),
     );
-    assert!(d < prefill_tol, "{dtype:?} prefill: relative diff {d}");
+    assert!(d < prefill_tol, "{dtype} prefill: relative diff {d}");
 
     // Decode: compare Metal against a CPU *prefill* of the full sequence so that both
     // use F32 activations (single-row CPU decode quantizes activations).
@@ -195,7 +205,7 @@ fn check_kv(dtype: DType, kv: DType, tol: f32, prefill_tol: f32) {
                 logits_rows: &[0],
             })
             .unwrap();
-        let fresh = model(dtype);
+        let fresh = model();
         fresh.init_kv_cache(12, block).unwrap();
         let p: Vec<usize> = (0..seq_a.len()).collect();
         let all = fresh
@@ -209,7 +219,7 @@ fn check_kv(dtype: DType, kv: DType, tol: f32, prefill_tol: f32) {
         let vocab = cpu.config.vocab_size;
         let c = &all[pos * vocab..(pos + 1) * vocab];
         let d = max_rel_diff(&g, c);
-        assert!(d < tol, "{dtype:?} decode step {step}: relative diff {d}");
+        assert!(d < tol, "{dtype} decode step {step}: relative diff {d}");
     }
 }
 
@@ -233,6 +243,36 @@ fn metal_matches_cpu_q4_0() {
 #[test]
 fn metal_matches_cpu_q4_k_q6_k_mixed() {
     check(DType::Q4_K, 1e-4, 1e-3);
+}
+
+/// Qwen-style attention: 64-wide heads with 2 query heads (query width 128 > hidden 64),
+/// Q/K/V biases (Qwen2) and per-head Q/K RMSNorms (Qwen3), Q8_0 weights.
+#[test]
+fn metal_matches_cpu_qwen_attention() {
+    let make = || {
+        let cfg = LlamaConfig {
+            attention_head_dim: Some(64),
+            ..config()
+        };
+        let (q_dim, kv_dim, hd) = (cfg.q_dim(), cfg.num_key_value_heads * 64, 64);
+        let mut m = model_with(cfg, config_k(), DType::Q8_0);
+        let vec = |len: usize, seed: usize, base: f32| {
+            let v: Vec<f32> = (0..len)
+                .map(|i| base + (((i * 31 + seed * 17) % 41) as f32 / 41.0 - 0.5))
+                .collect();
+            Some(Tensor::from_f32(&v, rllm_core::shape::Shape::new(vec![len]), Device::Cpu).unwrap())
+        };
+        for (i, l) in m.layers.iter_mut().enumerate() {
+            let a = &mut l.self_attn;
+            a.q_bias = vec(q_dim, 5 * i + 1, 0.0);
+            a.k_bias = vec(kv_dim, 5 * i + 2, 0.0);
+            a.v_bias = vec(kv_dim, 5 * i + 3, 0.0);
+            a.q_norm = vec(hd, 5 * i + 4, 1.0);
+            a.k_norm = vec(hd, 5 * i + 5, 1.0);
+        }
+        m
+    };
+    check_model(&make, "qwen-style Q8_0", 1e-4, 1e-3);
 }
 
 /// Prefix reuse on Metal: a sequence whose first two KV blocks were written by another
@@ -301,6 +341,7 @@ fn metal_split_context_decode_matches_cpu() {
             num_attention_heads: heads,
             num_key_value_heads: kv_heads,
             max_position_embeddings: 1024,
+            attention_head_dim: None,
             ..config()
         };
         check_split_context_decode(cfg);
