@@ -19,6 +19,7 @@ using namespace metal;
 struct block_q8_0 { half d; char  qs[32]; };
 struct block_q4_0 { half d; uchar qs[16]; };
 struct block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };   // 256 values
+struct block_q5_K { half d; half dmin; uchar scales[12]; uchar qh[32]; uchar qs[128]; };  // 256 values
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };  // 256 values
 
 // ── weight access: 8 consecutive values (quarter q of 32-value block ib of a row) ──
@@ -27,6 +28,7 @@ struct WQ8 {};
 struct WQ4 {};
 struct WF16 {};
 struct WQ4K {};
+struct WQ5K {};
 struct WQ6K {};
 
 // 6-bit scale and min of sub-block j (0..7) of a Q4_K super-block.
@@ -85,6 +87,24 @@ inline void load8(device const uchar* w, uint row, uint k, uint ib, uint q, thre
         out[4 + t] = d * float((v.y >> (8 * t + sh)) & 0x0F) - mn;
     }
 }
+// Q5_K: Q4_K plus a fifth bit, bit j of qh[l] for value l of sub-block j.
+inline void load8(device const uchar* w, uint row, uint k, uint ib, uint q, thread float* out, WQ5K) {
+    device const block_q5_K* b = (device const block_q5_K*)w + (ulong)row * (k / 256) + ib / 8;
+    const uint j = ib % 8;
+    const float2 sm = scale_min_k4(j, b->scales);
+    const float d = float(b->d) * sm.x, mn = float(b->dmin) * sm.y;
+    // 8-byte aligned: blocks are 176 bytes, qh starts at 16 and qs at 48.
+    const uint2 v = *(device const uint2*)(b->qs + (j / 2) * 32 + q * 8);
+    const uint2 hv = *(device const uint2*)(b->qh + q * 8);
+    const uint sh = (j % 2) * 4;
+    // Four 5-bit values per word: nibbles | fifth bits, then one uchar4 conversion.
+    const float4 a = float4(as_type<uchar4>(((v.x >> sh) & 0x0F0F0F0Fu) | (((hv.x >> j) & 0x01010101u) << 4)));
+    const float4 c = float4(as_type<uchar4>(((v.y >> sh) & 0x0F0F0F0Fu) | (((hv.y >> j) & 0x01010101u) << 4)));
+    for (uint t = 0; t < 4; ++t) {
+        out[t] = d * a[t] - mn;
+        out[4 + t] = d * c[t] - mn;
+    }
+}
 inline void load8(device const uchar* w, uint row, uint k, uint ib, uint q, thread float* out, WQ6K) {
     device const block_q6_K* b = (device const block_q6_K*)w + (ulong)row * (k / 256) + ib / 8;
     const uint p = (ib % 8) * 32 + q * 8;
@@ -132,8 +152,23 @@ inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thr
     const float d = float(b->d) * sm.x, mn = float(b->dmin) * sm.y;
     const uint4 v = *(device const uint4*)(b->qs + (j / 2) * 32 + h * 16);  // 16-byte aligned
     const uint sh = (j % 2) * 4;
-    for (uint t = 0; t < 4; ++t)
-        for (uint u = 0; u < 4; ++u) out[4 * t + u] = d * float((v[t] >> (8 * u + sh)) & 0x0F) - mn;
+    for (uint t = 0; t < 4; ++t) {
+        const float4 a = float4(as_type<uchar4>((v[t] >> sh) & 0x0F0F0F0Fu));
+        for (uint u = 0; u < 4; ++u) out[4 * t + u] = d * a[u] - mn;
+    }
+}
+inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thread float* out, WQ5K) {
+    device const block_q5_K* b = (device const block_q5_K*)w + (ulong)row * (k / 256) + ib / 8;
+    const uint j = ib % 8;
+    const float2 sm = scale_min_k4(j, b->scales);
+    const float d = float(b->d) * sm.x, mn = float(b->dmin) * sm.y;
+    const uint4 v = *(device const uint4*)(b->qs + (j / 2) * 32 + h * 16);  // 16-byte aligned
+    const uint4 hv = *(device const uint4*)(b->qh + h * 16);
+    const uint sh = (j % 2) * 4;
+    for (uint t = 0; t < 4; ++t) {
+        const float4 a = float4(as_type<uchar4>(((v[t] >> sh) & 0x0F0F0F0Fu) | (((hv[t] >> j) & 0x01010101u) << 4)));
+        for (uint u = 0; u < 4; ++u) out[4 * t + u] = d * a[u] - mn;
+    }
 }
 inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thread float* out, WQ6K) {
     device const block_q6_K* b = (device const block_q6_K*)w + (ulong)row * (k / 256) + ib / 8;
@@ -343,6 +378,75 @@ kernel void mv_q4_k(LINEAR_ARGS, uint tg [[threadgroup_position_in_grid]],
                 q1 += step;
                 sc += step;
                 dh += step;
+            }
+        }
+        for (uint r = 0; r < MVK_ROWS; ++r) {
+            const float s = simd_sum(sumf[r]);
+            if (lane == 0 && first + r < n) {
+                device float* o = y + (ulong)mi * ldy + first + r;
+                *o = accumulate ? *o + s : s;
+            }
+        }
+    }
+}
+
+// Q5_K (llama.cpp's kernel_mul_mv_q5_K_f32): 8 lanes per super-block, 4 super-blocks
+// per step. Lane (iq, ir) covers values 8*ir..+8 of sub-blocks 2iq, 2iq+1, 2iq+4, 2iq+5;
+// the fifth bits are summed separately (acc2) and weighted by 16.
+kernel void mv_q5_k(LINEAR_ARGS, uint tg [[threadgroup_position_in_grid]],
+                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const short ix = lane % 4, tid = lane / 4, iq = tid / 4, ir = tid % 4, l0 = 8 * ir;
+    const uint nb = k / 256;
+    const uint first = (tg * 2 + sg) * MVK_ROWS;
+    const uint rowb = nb * sizeof(block_q5_K);
+    device const block_q5_K* xb = (device const block_q5_K*)w + (ulong)min(first, n - 1) * nb;
+    const uchar hm1 = 1 << (2 * iq), hm2 = hm1 << 1, hm3 = hm1 << 4, hm4 = hm2 << 4;
+    for (uint mi = 0; mi < m; ++mi) {
+        device const float* y1 = x + (ulong)mi * k + ix * 256 + 64 * iq + l0;
+        float sumf[MVK_ROWS] = {0.0f, 0.0f};
+        float yl[16], yh[16];
+        for (uint ib = ix; ib < nb; ib += 4, y1 += 4 * 256) {
+            device const float* y2 = y1 + 128;
+            float4 sumy = 0.0f;
+            for (short l = 0; l < 8; ++l) {
+                yl[l] = y1[l];
+                yl[l + 8] = y1[l + 32];
+                yh[l] = y2[l];
+                yh[l + 8] = y2[l + 32];
+                sumy += float4(yl[l], yl[l + 8], yh[l], yh[l + 8]);
+            }
+            device const uchar* q1 = xb[ib].qs + 32 * iq + l0;
+            device const uchar* qh = xb[ib].qh + l0;
+            device const half* dh = &xb[ib].d;
+            device const ushort* a = (device const ushort*)xb[ib].scales + iq;
+            for (uint r = 0; r < MVK_ROWS; ++r) {
+                device const uchar* q2 = q1 + 64;
+                ushort sc16[4];
+                sc16[0] = a[0] & 0x3f3f;
+                sc16[1] = a[2] & 0x3f3f;
+                sc16[2] = ((a[4] >> 0) & 0x0f0f) | ((a[0] & 0xc0c0) >> 2);
+                sc16[3] = ((a[4] >> 4) & 0x0f0f) | ((a[2] & 0xc0c0) >> 2);
+                thread const uchar* sc8 = (thread const uchar*)sc16;
+                float4 acc1 = 0.0f, acc2 = 0.0f;
+                for (short l = 0; l < 8; ++l) {
+                    const uchar h = qh[l];
+                    acc1[0] += yl[l] * (q1[l] & 0x0F);
+                    acc1[1] += yl[l + 8] * (q1[l] & 0xF0);
+                    acc1[2] += yh[l] * (q2[l] & 0x0F);
+                    acc1[3] += yh[l + 8] * (q2[l] & 0xF0);
+                    acc2[0] += h & hm1 ? yl[l] : 0.0f;
+                    acc2[1] += h & hm2 ? yl[l + 8] : 0.0f;
+                    acc2[2] += h & hm3 ? yh[l] : 0.0f;
+                    acc2[3] += h & hm4 ? yh[l + 8] : 0.0f;
+                }
+                sumf[r] += float(dh[0]) * (sc8[0] * (acc1[0] + 16.0f * acc2[0]) + sc8[1] * (acc1[1] / 16.0f + 16.0f * acc2[1]) +
+                                           sc8[4] * (acc1[2] + 16.0f * acc2[2]) + sc8[5] * (acc1[3] / 16.0f + 16.0f * acc2[3])) -
+                           float(dh[1]) * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+                const uint step = first + r + 1 < n ? rowb : 0;
+                q1 += step;
+                qh += step;
+                dh += step / 2;
+                a += step / 2;
             }
         }
         for (uint r = 0; r < MVK_ROWS; ++r) {
@@ -728,8 +832,8 @@ template [[host_name("mvm_q8_0")]] kernel mvm_t mvm<1, 1, 16, MvmQ8>;
 // ── few-row MMA GEMM for K-quants (2-8 activation rows) ──
 // Same scheme as `mvm`: one 64-weight unit per simdgroup step, quants as exact halves,
 // scales applied to each unit's MMA result, K split over NSG simdgroups, the next unit
-// prefetched. Q4_K is adapted from llama.cpp's `kernel_mul_mv_mma_q5_K_f32` (MIT; Q4_K
-// is Q5_K without the high bits): a unit is a pair of 32-value sub-blocks sharing qs
+// prefetched. Adapted from llama.cpp's `kernel_mul_mv_mma_q5_K_f32` (MIT; Q4_K is Q5_K
+// without the high bits): a unit is a pair of 32-value sub-blocks sharing qs
 // bytes (low / high nibble), lane k-index j of MMA step s holds byte
 // 8*(j/2) + 2*(j%2) + 4*(s/2) + s%2 of the pair; mins are removed with per-sub-block
 // activation sums.
@@ -739,17 +843,21 @@ inline float2 mvk_scale_min(thread const uint* w, short j) {
     return float2(((w[2] >> s) & 0xF) | (((w[0] >> (s + 6)) & 3) << 4),
                   ((w[2] >> (s + 4)) & 0xF) | (((w[1] >> (s + 6)) & 3) << 4));
 }
+// Q5_K adds `qh`: bytes of the same positions as `q`, fifth bits 2*(ip%4) (low nibbles)
+// and 2*(ip%4) + 1 (high nibbles).
 struct MvkQ4K { uint2 q; uint sc[3]; uint dm; };
-template <short NT>
-inline void mvk_load(device const block_q4_K* const* xr, uint ip, short fn, thread MvkQ4K* a) {
+struct MvkQ5K { uint2 q; uint sc[3]; uint dm; uint2 qh; };
+template <short NT, typename B, typename A>
+inline void mvk_load(device const B* const* xr, uint ip, short fn, thread A* a) {
     for (short t = 0; t < NT; ++t) {
-        device const block_q4_K* xb = xr[t] + ip / 4;
+        device const B* xb = xr[t] + ip / 4;
         device const uint* sp = (device const uint*)xb->scales;
         a[t].q = *((device const uint2*)(xb->qs + 32 * (ip % 4)) + fn / 2);
         a[t].sc[0] = sp[0];
         a[t].sc[1] = sp[1];
         a[t].sc[2] = sp[2];
         a[t].dm = *(device const uint*)xb;
+        if constexpr (is_same<A, MvkQ5K>::value) a[t].qh = *((device const uint2*)xb->qh + fn / 2);
     }
 }
 // xs[rt][e][h]: values b, b+1 and b+4, b+5 (b = 8*(fm/2) + 2*(fm%2)) of sub-block h.
@@ -762,14 +870,15 @@ inline void mvk_load_x(device const float2* const (*yp)[2], uint ip, thread floa
                 xs[rt][e][h][1] = yp[rt][e][ip * 32 + h * 16 + 2];
             }
 }
-template <short NT, short RT, short NSG>
-kernel void mvm_q4k(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
-                    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+template <short NT, short RT, short NSG, typename B, typename A>
+kernel void mvm_q45k(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
+                     ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr bool Q5 = is_same<A, MvkQ5K>::value;
     threadgroup float red[NSG * RT * NT * 64];
     const short fm = ((lane / 4) & 4) + ((lane / 2) % 4), fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     const uint i01 = tgp.x * (8 * NT), i11 = tgp.y * (8 * RT);
-    device const block_q4_K* xr[NT];
-    for (short t = 0; t < NT; ++t) xr[t] = (device const block_q4_K*)w + (ulong)min(i01 + 8 * t + fm, n - 1) * (k / 256);
+    device const B* xr[NT];
+    for (short t = 0; t < NT; ++t) xr[t] = (device const B*)w + (ulong)min(i01 + 8 * t + fm, n - 1) * (k / 256);
     device const float2* yp[RT][2];
     for (short rt = 0; rt < RT; ++rt)
         for (short e = 0; e < 2; ++e)
@@ -778,13 +887,13 @@ kernel void mvm_q4k(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
     for (short rt = 0; rt < RT; ++rt)
         for (short t = 0; t < NT; ++t) acc[rt][t][0] = acc[rt][t][1] = 0.0f;
     const uint np = k / 64;
-    MvkQ4K an[NT];
+    A an[NT];
     float2 xn[RT][2][2][2];
     const uint ip0 = min((uint)sg, np - 1);
     mvk_load<NT>(xr, ip0, fn, an);
     mvk_load_x<RT>(yp, ip0, xn);
     for (uint ip = sg; ip < np; ip += NSG) {
-        MvkQ4K ac[NT];
+        A ac[NT];
         float2 xs[RT][2][2][2];
         for (short t = 0; t < NT; ++t) ac[t] = an[t];
         for (short rt = 0; rt < RT; ++rt)
@@ -813,10 +922,18 @@ kernel void mvm_q4k(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
             half2 a[2][2][2];
             for (short wd = 0; wd < 2; ++wd) {
                 const ushort2 qw = as_type<ushort2>(wd ? ac[t].q.y : ac[t].q.x);
-                a[0][wd][0] = mvm_1024_plus(qw & ushort2(0x000F)) - half2(1024.0h);
-                a[0][wd][1] = mvm_1024_plus((qw >> 8) & ushort2(0x000F)) - half2(1024.0h);
-                a[1][wd][0] = mvm_1024_plus(qw & ushort2(0x00F0)) - half2(1024.0h);
-                a[1][wd][1] = mvm_1024_plus((qw >> 8) & ushort2(0x00F0)) - half2(1024.0h);
+                ushort2 q[2][2] = {{qw & ushort2(0x000F), (qw >> 8) & ushort2(0x000F)},
+                                   {qw & ushort2(0x00F0), (qw >> 8) & ushort2(0x00F0)}};
+                if constexpr (Q5) {
+                    // Fifth bits as 16 (low nibbles) or 256 (high nibbles, kept as 16q).
+                    const ushort2 hw = as_type<ushort2>(wd ? ac[t].qh.y : ac[t].qh.x) >> (2 * (ip % 4));
+                    q[0][0] |= (hw & ushort2(1)) << 4;
+                    q[0][1] |= ((hw >> 8) & ushort2(1)) << 4;
+                    q[1][0] |= (hw & ushort2(2)) << 7;
+                    q[1][1] |= ((hw >> 8) & ushort2(2)) << 7;
+                }
+                for (short h = 0; h < 2; ++h)
+                    for (short o = 0; o < 2; ++o) a[h][wd][o] = mvm_1024_plus(q[h][o]) - half2(1024.0h);
             }
             for (short h = 0; h < 2; ++h) {
                 simdgroup_float8x8 mp[RT];
@@ -956,9 +1073,10 @@ kernel void mvm_q6k(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
 // 1, 2 or 4 tiles and 4, 8 or 16 simdgroups: 2x8 and 2x4 tie, others 4-45% slower).
 // llama.cpp dequantizes Q4_K and Q6_K to F32 per lane here (`kernel_mul_mv_mma_gen`); a
 // port of that was 3-16% slower than these per Llama-3.2-1B layer. Rows need k % 256 == 0.
-typedef decltype(mvm_q4k<2, 1, 8>) mvm_q4k_t;
+typedef decltype(mvm_q45k<2, 1, 8, block_q4_K, MvkQ4K>) mvm_q4k_t;
 typedef decltype(mvm_q6k<2, 1, 8>) mvm_q6k_t;
-template [[host_name("mvm_q4_k")]] kernel mvm_q4k_t mvm_q4k<2, 1, 8>;
+template [[host_name("mvm_q4_k")]] kernel mvm_q4k_t mvm_q45k<2, 1, 8, block_q4_K, MvkQ4K>;
+template [[host_name("mvm_q5_k")]] kernel mvm_q4k_t mvm_q45k<2, 1, 8, block_q5_K, MvkQ5K>;
 template [[host_name("mvm_q6_k")]] kernel mvm_q6k_t mvm_q6k<2, 1, 8>;
 
 // ── small-batch GEMM: up to 8*NT activation rows on simdgroup matrices ──
@@ -1049,6 +1167,7 @@ MMS_ALL(WQ8, "q8_0")
 MMS_ALL(WQ4, "q4_0")
 MMS_ALL(WF16, "f16")
 MMS_ALL(WQ4K, "q4_k")
+MMS_ALL(WQ5K, "q5_k")
 MMS_ALL(WQ6K, "q6_k")
 
 constant constexpr uint BK = 32;
@@ -1220,6 +1339,7 @@ MMH_KERNEL(mm_q8_0, WQ8, false)
 MMH_KERNEL(mm_q4_0, WQ4, false)
 MMH_KERNEL(mm_f16, WF16, false)
 MMH_KERNEL(mm_q4_k, WQ4K, false)
+MMH_KERNEL(mm_q5_k, WQ5K, false)
 MMH_KERNEL(mm_q6_k, WQ6K, true)
 
 // ── quantized / F16-weight tiled matrix-matrix, 64x32 output tile ──
@@ -1362,6 +1482,7 @@ MML_ALL(WQ8, q8_0)
 MML_ALL(WQ4, q4_0)
 MML_ALL(WF16, f16)
 MML_ALL(WQ4K, q4_k)
+MML_ALL(WQ5K, q5_k)
 MML_ALL(WQ6K, q6_k)
 
 // ── quantized / F16-weight GEMM for 9-16 tokens: 64 rows x 16 tokens per threadgroup ──
@@ -1479,6 +1600,7 @@ MMH_ALL(WQ8, q8_0)
 MMH_ALL(WQ4, q4_0)
 MMH_ALL(WF16, f16)
 MMH_ALL(WQ4K, q4_k)
+MMH_ALL(WQ5K, q5_k)
 MMH_ALL(WQ6K, q6_k)
 
 // ── F32 -> F16 conversion of a linear layer's input (prefill) ──
@@ -1505,6 +1627,7 @@ EMBED_KERNEL(embed_q8_0, WQ8)
 EMBED_KERNEL(embed_q4_0, WQ4)
 EMBED_KERNEL(embed_f16, WF16)
 EMBED_KERNEL(embed_q4_k, WQ4K)
+EMBED_KERNEL(embed_q5_k, WQ5K)
 EMBED_KERNEL(embed_q6_k, WQ6K)
 
 // ── RMSNorm: one threadgroup (256 threads) per output row ──

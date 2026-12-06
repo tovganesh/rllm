@@ -107,6 +107,21 @@ The prompt rows are after PR #44, which reworked the prefill attention kernel fo
 
 Before the change, an ablation at 512 tokens attributed 7.3 ms to the score products, 2.8 ms to P×V and 6.0 ms to K/V loads. Padding the staged rows against bank conflicts saved 2%. The same two-part layout for 64- and 128-wide heads was 0–2% slower, so those keep one part. Interleaved A/B against #43: Gemma pp512 +3.4%, pp512 @ d2048 +8.1%; Qwen3, Qwen2.5, Llama 3.2 1B and SmolLM2 within ±1% (including at d2048). Decode uses the split-K matrix-vector kernel (`mvs_q8_0`) on tall matrices with 1024- to 2047-wide rows (Gemma's 13,824 x 1,152 gate/up, the LM heads), which took Gemma decode from 79 to 82 t/s and Qwen3-0.6B from 126 to 133 t/s.
 
+### Native Q5_K (Llama-3.2-1B Q5_K_M, Apple M4)
+
+Q5_K weights run natively since PR #45; before, the loader converted them to Q8_0 (911 MB file vs 1,321 MB for Q8_0, so ~30% less weight memory and decode traffic). `Llama-3.2-1B-Instruct-Q5_K_M.requant` was made from the Q8_0 file with `llama-quantize --allow-requantize` (Q5_K for every linear layer but half of `attn_v` / `ffn_down` and the embeddings, which are Q6_K). Against llama.cpp (`bench_vs_llamacpp.py`, CPU with `--threads 4`):
+
+| model | device | test | llama.cpp t/s | rllm t/s | rllm / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: |
+| Llama-3.2-1B-Instruct-Q5_K_M.requant | cpu | pp128 | 257 | 369 | 1.44x |
+| Llama-3.2-1B-Instruct-Q5_K_M.requant | cpu | pp512 | 229 | 511 | 2.23x |
+| Llama-3.2-1B-Instruct-Q5_K_M.requant | cpu | tg128 | 69 | 73 | 1.05x |
+| Llama-3.2-1B-Instruct-Q5_K_M.requant | metal | pp128 | 1,424 | 1,460 | 1.02x |
+| Llama-3.2-1B-Instruct-Q5_K_M.requant | metal | pp512 | 1,474 | 1,528 | 1.04x |
+| Llama-3.2-1B-Instruct-Q5_K_M.requant | metal | tg128 | 97 | 98 | 1.01x |
+
+Against the previous Q8_0 conversion (same file, interleaved runs, default threads): decode +24% on Metal (79 -> 98 tok/s) and +26% on CPU (74 -> 94 tok/s). Metal prompts are -3% at 128-512 tokens (+1% at 16). CPU prompts are -3% at 512 tokens but -29% at 128 and -37% at 64: Q8_0 batches use i8mm `SMMLA`, the K-quants use `SDOT` (the same gap Q4_K_M has). Perplexity of SmolLM2-135M Q5_K_M (where only `ffn_down` is Q5_K; 576-wide rows fall back to Q5_1, still converted to Q8_0): CPU -0.04% vs llama.cpp (-0.05% before), Metal +0.17% (+0.22% before).
+
 ### Head-to-head on an Apple M4 (latest)
 
 `python3 scripts/bench_vs_llamacpp.py --device {cpu,metal} <models>`: llama-bench (`-ngl 0` / `-ngl 99`) vs `rllm bench --model`, pp = one forward pass over N tokens, tg = per-token decode, 3 repetitions, 4 CPU threads. Ratios above 1.00x mean rllm is faster. Single runs vary by a few percent (llama.cpp's Metal tg128 on SmolLM2 ranged 283–347 tok/s across runs). The `.requant` Llama-3.2-1B files were made from the Q8_0 file with `llama-quantize --allow-requantize`; both engines load the same file.

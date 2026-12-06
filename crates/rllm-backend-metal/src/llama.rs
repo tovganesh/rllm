@@ -28,6 +28,7 @@ enum WKind {
     Q8,
     Q4,
     Q4K,
+    Q5K,
     Q6K,
 }
 
@@ -39,6 +40,7 @@ impl WKind {
             WKind::Q8 => "q8_0",
             WKind::Q4 => "q4_0",
             WKind::Q4K => "q4_k",
+            WKind::Q5K => "q5_k",
             WKind::Q6K => "q6_k",
         }
     }
@@ -167,7 +169,7 @@ const DECODE_CHUNK_MIN: usize = 64;
 fn mv_max_rows(kind: WKind) -> usize {
     match kind {
         WKind::F32 => 8,
-        WKind::Q8 | WKind::Q4 | WKind::Q4K | WKind::Q6K => 1,
+        WKind::Q8 | WKind::Q4 | WKind::Q4K | WKind::Q5K | WKind::Q6K => 1,
         WKind::F16 => 4,
     }
 }
@@ -191,7 +193,7 @@ fn mv_kernel(kind: WKind, m: usize, rows: usize, cols: usize) -> (String, u64, u
     let split = cols >= MV_SPLIT_MIN_COLS || (cols >= MV_SPLIT_MIN_COLS_TALL && rows >= MV_SPLIT_MIN_ROWS);
     match (kind, m) {
         (WKind::Q8, 1) if split => (format!("mvs_{f}"), 1, 256),
-        (WKind::Q4K | WKind::Q6K, 1) => (format!("mv_{f}"), 4, 64),
+        (WKind::Q4K | WKind::Q5K | WKind::Q6K, 1) => (format!("mv_{f}"), 4, 64),
         (_, 1) => (format!("mv_{f}"), 8, 64),
         (_, 2) => (format!("mv2_{f}"), 8, 64),
         (_, 3 | 4) => (format!("mv4_{f}"), 8, 64),
@@ -288,8 +290,8 @@ impl MetalLlama {
         Device::system_default().is_some()
     }
 
-    /// Uploads a CPU-loaded model to the default Metal device. F32, Q8_0, Q4_0, Q4_K and
-    /// Q6_K weights are uploaded as they are (F32 as F16 when exact); the CPU-only
+    /// Uploads a CPU-loaded model to the default Metal device. F32, Q8_0, Q4_0, Q4_K, Q5_K
+    /// and Q6_K weights are uploaded as they are (F32 as F16 when exact); the CPU-only
     /// formats are converted: repacked `Q4_0x4` back to Q4_0, Q5_0 losslessly to Q8_0.
     pub fn from_cpu_model<B: Backend>(model: &LlamaModel<B>) -> Result<Self> {
         let device =
@@ -324,32 +326,38 @@ impl MetalLlama {
             "mv_q4_0",
             "mv_f16",
             "mv_q4_k",
+            "mv_q5_k",
             "mv_q6_k",
             "mm_f32",
             "mm_q8_0",
             "mm_q4_0",
             "mm_f16",
             "mm_q4_k",
+            "mm_q5_k",
             "mm_q6_k",
             "mml_q8_0",
             "mml_q4_0",
             "mml_f16",
             "mml_q4_k",
+            "mml_q5_k",
             "mml_q6_k",
             "mml1_q8_0",
             "mml1_q4_0",
             "mml1_f16",
             "mml1_q4_k",
+            "mml1_q5_k",
             "mml1_q6_k",
             "mmlg_q8_0",
             "mmlg_q4_0",
             "mmlg_f16",
             "mmlg_q4_k",
+            "mmlg_q5_k",
             "mmlg_q6_k",
             "mmlg1_q8_0",
             "mmlg1_q4_0",
             "mmlg1_f16",
             "mmlg1_q4_k",
+            "mmlg1_q5_k",
             "mmlg1_q6_k",
             "to_half",
             "embed_f32",
@@ -357,6 +365,7 @@ impl MetalLlama {
             "embed_q4_0",
             "embed_f16",
             "embed_q4_k",
+            "embed_q5_k",
             "embed_q6_k",
             "rms_norm",
             "rms_norm_h",
@@ -371,14 +380,16 @@ impl MetalLlama {
             "mvm_q8_0",
             "mvm_q4_0",
             "mvm_q4_k",
+            "mvm_q5_k",
             "mvm_q6_k",
             "mvs_q8_0",
         ];
+        // No `mv{2,4,8}_q5_k`: quantized weights use `mvm` for 2-8 rows.
         let mv_names: Vec<String> = ["f32", "f16", "q8_0", "q4_0", "q4_k", "q6_k"]
             .iter()
             .flat_map(|f| [2, 4, 8].map(|r| format!("mv{r}_{f}")))
             .chain(
-                ["f16", "q8_0", "q4_0", "q4_k", "q6_k"]
+                ["f16", "q8_0", "q4_0", "q4_k", "q5_k", "q6_k"]
                     .iter()
                     .flat_map(|f| ["mms1", "mms2", "mms2r2", "mms3r2", "mmh", "mmh1"].map(|t| format!("{t}_{f}"))),
             )
@@ -433,6 +444,7 @@ impl MetalLlama {
                 DType::Q8_0 => WKind::Q8,
                 DType::Q4_0 => WKind::Q4,
                 DType::Q4_K => WKind::Q4K,
+                DType::Q5_K => WKind::Q5K,
                 DType::Q6_K => WKind::Q6K,
                 other => {
                     return Err(RllmError::BackendError(format!(
@@ -728,7 +740,7 @@ fn to_metal_format(t: &Tensor) -> Result<Option<Tensor>> {
             let src = &t.storage().as_cpu()?.as_bytes()[t.offset()..t.offset() + t.dtype().storage_bytes(t.numel())];
             rllm_backend_cpu::ops::tiles::unpack(dtype, src, n, k)
         }
-        DType::Q4_K | DType::Q6_K if !t.dims()[1].is_multiple_of(256) => {
+        DType::Q4_K | DType::Q5_K | DType::Q6_K if !t.dims()[1].is_multiple_of(256) => {
             let dense = dequantize_to_f32(t)?;
             let mut bytes = vec![0u8; dense.len() / 32 * 34];
             quantize_f32_to_q8_0(&dense, &mut bytes);
