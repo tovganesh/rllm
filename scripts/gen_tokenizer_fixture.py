@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Generate tokenizer fixtures with llama.cpp.
 
-Usage: python3 scripts/gen_tokenizer_fixture.py <model.gguf> <out.json>
+Usage: python3 scripts/gen_tokenizer_fixture.py <model.gguf> <out.json> [extra text ...]
+Extra texts (e.g. the model's chat markers) are appended to the fixed corpus.
 Requires `llama-tokenize` (llama.cpp) on PATH.
 """
 import json, subprocess, sys, tempfile, os
-model, out = sys.argv[1], sys.argv[2]
+model, out, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
 corpus = [
     "The capital of France is",
     "Hello, world!",
@@ -32,7 +33,7 @@ corpus = [
     "",
 ]
 cases = []
-for text in corpus:
+for text in corpus + extra:
     with tempfile.NamedTemporaryFile('w', delete=False, encoding='utf-8') as f:
         f.write(text); path = f.name
     r = subprocess.run(['llama-tokenize', '-m', model, '-f', path, '--ids', '--log-disable'],

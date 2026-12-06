@@ -109,7 +109,7 @@ enum Commands {
 
     /// Generate text from a GGUF model
     Generate {
-        /// Path to a GGUF model file (llama, qwen2 or qwen3 architecture; byte-level BPE tokenizer)
+        /// Path to a GGUF model file (llama, qwen2 or qwen3 architecture; BPE or SentencePiece tokenizer)
         #[arg(long)]
         model: std::path::PathBuf,
 

@@ -1,0 +1,8 @@
+{
+ "generator": "llama-perplexity -c 128 -ngl 0 on crates/rllm-models/tests/fixtures/story.txt",
+ "ctx": 128,
+ "text": "crates/rllm-models/tests/fixtures/story.txt",
+ "ppl": {
+  "stories15M-q8_0": 2.6597
+ }
+}

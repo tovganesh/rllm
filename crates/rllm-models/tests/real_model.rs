@@ -163,8 +163,7 @@ fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str, exact: bool) {
             let text = b.tokenizer.decode(&out, true);
             assert_eq!(text, expected, "[{fixture_name}] greedy completion of {prompt:?}");
         } else {
-            // Special tokens in the completion (e.g. Qwen3's `<think>`) are single tokens.
-            let completion = b.tokenizer.encode(expected, false, true);
+            let completion = completion_tokens(b, prompt, expected);
             let (_, gap) = greedy(&b.model, &ids, max_tokens, &[], Some(&completion));
             eprintln!(
                 "[{fixture_name}] {:?}: largest gap {gap:.4} logits",
@@ -175,6 +174,19 @@ fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str, exact: bool) {
                 "[{fixture_name}] {prompt:?}: llama.cpp token {gap:.4} logits below rllm's argmax"
             );
         }
+    }
+}
+
+/// Tokens of a completion as generated after `prompt`: the tail of `prompt + completion`
+/// tokenized together (encoding the completion alone would, with SentencePiece, add a
+/// second space prefix). Special tokens (e.g. Qwen3's `<think>`) are parsed.
+fn completion_tokens(b: &GgufBundle<CpuBackend>, prompt: &str, completion: &str) -> Vec<u32> {
+    let p = b.tokenizer.encode(prompt, true, true);
+    let all = b.tokenizer.encode(&format!("{prompt}{completion}"), true, true);
+    if all.starts_with(&p) {
+        all[p.len()..].to_vec()
+    } else {
+        b.tokenizer.encode(completion, false, true)
     }
 }
 
@@ -202,7 +214,11 @@ fn check_teacher_forced(b: &GgufBundle<CpuBackend>, fixture_name: &str, tol: f32
     let mut worst = 0f32;
     for case in fx["cases"].as_array().unwrap() {
         let prompt = b.tokenizer.encode(case["prompt"].as_str().unwrap(), true, true);
-        let completion = b.tokenizer.encode(case["completion"].as_str().unwrap(), false, true);
+        let completion = completion_tokens(
+            b,
+            case["prompt"].as_str().unwrap(),
+            case["completion"].as_str().unwrap(),
+        );
         let mut all = prompt.clone();
         all.extend_from_slice(&completion);
         let n = all.len();
@@ -486,4 +502,93 @@ fn other_architectures_match_llama_cpp() {
             "[{name}] perplexity {got:.4} vs llama.cpp {expected:.4}"
         );
     }
+}
+
+/// SentencePiece (`tokenizer.ggml.model = llama`) on Gemma 3's 262k vocabulary against
+/// llama-tokenize. Skipped when `models/gemma-3-1b-it-Q8_0.gguf` is absent:
+///
+/// ```text
+/// curl -L -o models/gemma-3-1b-it-Q8_0.gguf \
+///   https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q8_0.gguf
+/// ```
+#[test]
+fn sentencepiece_tokenizer_matches_llama_cpp() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/gemma-3-1b-it-Q8_0.gguf");
+    if !path.exists() {
+        eprintln!("skipping: {} not found", path.display());
+        return;
+    }
+    let g = rllm_models::MappedGguf::open(&path).unwrap();
+    let tok = rllm_models::BpeTokenizer::from_gguf(&g.header).unwrap();
+    assert!(tok.add_bos);
+    assert!(tok.stop_token_ids.contains(&tok.token_id("<end_of_turn>").unwrap()));
+    let mut failures = Vec::new();
+    for case in fixture("gemma3_tokenizer.json")["cases"].as_array().unwrap() {
+        let text = case["text"].as_str().unwrap();
+        let expected: Vec<u32> = case["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let got = tok.encode(text, true, true);
+        if got != expected {
+            failures.push(format!("{text:?}\n  expected {expected:?}\n  got      {got:?}"));
+        }
+        // Lossless round trip after the BOS token (Gemma does not add a space prefix).
+        assert_eq!(tok.decode(&got[1..], false), text, "round trip of {text:?}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A Llama-architecture model with the Llama 2 SentencePiece tokenizer (space prefix,
+/// byte fallback) end to end against llama.cpp: tokenizer, greedy completions and
+/// perplexity (on in-domain story text: on text far outside its training data this
+/// 15M-parameter model's perplexity is in the thousands, where tiny logit differences
+/// dominate). Skipped when the 27 MB file is absent:
+///
+/// ```text
+/// curl -L -o models/stories15M-q8_0.gguf \
+///   https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q8_0.gguf
+/// ```
+#[test]
+fn sentencepiece_llama_matches_llama_cpp() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("models/stories15M-q8_0.gguf");
+    if !path.exists() {
+        eprintln!("skipping: {} not found", path.display());
+        return;
+    }
+    let b = GgufBundle::load(&path, Arc::new(CpuBackend), &LoadOptions::default()).unwrap();
+    for case in fixture("stories15m_tokenizer.json")["cases"].as_array().unwrap() {
+        let text = case["text"].as_str().unwrap();
+        let expected: Vec<u32> = case["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(b.tokenizer.encode(text, true, true), expected, "tokens of {text:?}");
+    }
+    check_greedy(&b, "stories15m_greedy.json", false);
+
+    let fx = fixture("stories15m_perplexity.json");
+    let ctx = fx["ctx"].as_u64().unwrap() as usize;
+    let text = std::fs::read_to_string(root.join(fx["text"].as_str().unwrap())).unwrap();
+    let tokens = b.tokenizer.encode(&text, true, false);
+    let got = rllm_models::perplexity(&b.model, &tokens, ctx, b.tokenizer.bos_token_id)
+        .unwrap()
+        .ppl;
+    let expected = fx["ppl"]["stories15M-q8_0"].as_f64().unwrap();
+    let rel = (got - expected) / expected;
+    eprintln!(
+        "[stories15M] PPL rllm {got:.4} vs llama.cpp {expected:.4} ({:+.2}%)",
+        rel * 100.0
+    );
+    assert!(rel.abs() < 0.01, "perplexity {got:.4} vs llama.cpp {expected:.4}");
 }
