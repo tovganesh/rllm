@@ -139,16 +139,15 @@ const ATTN_TILE_ROWS: usize = 32;
 /// Keys per step of the prefill attention kernel (must match `ATTN_KB` in the shaders).
 const ATTN_KB: usize = 32;
 
-/// Threadgroups per (head, tile) of the prefill attention kernel, each writing a share
-/// of the output columns (`ATTN_DV` in the shaders): heads wider than 128 are split.
+/// Column parts of the prefill attention kernel (`ATTN_NSPL` in the shaders): heads
+/// wider than 128 are split over two sets of four simdgroups (256 threads).
 fn attn_tile_parts(hd: usize) -> usize {
     if hd > 128 {
-        hd / ATTN_TILE_DV_WIDE
+        2
     } else {
         1
     }
 }
-const ATTN_TILE_DV_WIDE: usize = 128;
 
 /// Keys per threadgroup of the decode attention kernel; longer contexts are split over
 /// several threadgroups and combined. Swept on an M4 (Llama-3.2-1B, 2k/8k context):
@@ -1421,13 +1420,13 @@ impl LanguageModel for MetalLlama {
                 };
                 if !tiles.is_empty() {
                     // Dynamic threadgroup memory: K, then V, staging (KB x hd halves).
-                    let tg_bytes = (ATTN_KB * hd * 2) as u64;
+                    let tg_bytes = (ATTN_KB * (hd + 8) * 2) as u64;
                     e.enc.set_threadgroup_memory_length(0, tg_bytes);
                     e.groups(
                         self.pipeline(&format!("attention_tile32_hd{hd}_{}", self.kv_type)),
                         &attn_args(b("tiles"), [Arg::U(0); 3]),
-                        (nq as u64, tiles.len() as u64, attn_tile_parts(hd) as u64),
-                        128,
+                        (nq as u64, tiles.len() as u64, 1),
+                        128 * attn_tile_parts(hd) as u64,
                     );
                 }
                 if !singles.is_empty() {
