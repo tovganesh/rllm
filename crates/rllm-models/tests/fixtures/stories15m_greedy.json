@@ -1,0 +1,30 @@
+{
+ "model": "stories15M-q8_0.gguf",
+ "generator": "llama-completion greedy (--temp 0 --top-k 1 -ngl 0), -n 32",
+ "cases": [
+  {
+   "prompt": "The capital of France is",
+   "max_tokens": 32,
+   "completion": " a very special person. He is very intelligent and he knows many things. He has a special job to do. He has to help people who are in",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "max_tokens": 32,
+   "completion": "\"Oh, I see,\" said the 3-year-old.\nThe three-year-old girl was so excited to see the toy.",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "Rust is a systems programming language that",
+   "max_tokens": 32,
+   "completion": " people use to talk to each other. They are called a network of friends who help each other. They are very kind and compassionate. They like",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "Once upon a time, there was a dragon who",
+   "max_tokens": 32,
+   "completion": " lived in a big cave. The dragon was very big and had sharp teeth. One day, a little girl named Lily went to the cave to see",
+   "stopped_on_eos": false
+  }
+ ]
+}
