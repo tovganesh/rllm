@@ -2020,7 +2020,11 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             if (grow) {
                 simdgroup_float8x8 df;
                 simdgroup_load(df, Dbuf[sg], 8);
-                for (uint i = 0; i < ND; ++i) simdgroup_multiply(O[i], df, O[i]);
+                for (uint i = 0; i < ND; ++i) {
+                    simdgroup_float8x8 t;   // not in place (see below)
+                    simdgroup_multiply(t, df, O[i]);
+                    O[i] = t;
+                }
             }
             for (uint c = 0; c < KB / 8; ++c) {
                 simdgroup_half8x8 pf;
@@ -2049,11 +2053,13 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     device float* obase = out + ((ulong)(r0 + 8 * sg) * nq + head) * HD;
     const ulong ostride = (ulong)nq * HD;
     for (uint i = 0; i < ND; ++i) {
-        simdgroup_multiply(O[i], inv, O[i]);
+        // Not in place: an in-place product gives wrong results on some GPUs (CI's).
+        simdgroup_float8x8 o;
+        simdgroup_multiply(o, inv, O[i]);
         if (sub == 8) {
-            simdgroup_store(O[i], obase + i * 8, ostride);
+            simdgroup_store(o, obase + i * 8, ostride);
         } else {
-            simdgroup_store(O[i], Dbuf[sg], 8);
+            simdgroup_store(o, Dbuf[sg], 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint idx = lane; idx < sub * 8; idx += 32)
                 obase[(idx / 8) * ostride + i * 8 + idx % 8] = Dbuf[sg][idx];
