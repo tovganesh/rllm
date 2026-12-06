@@ -92,13 +92,20 @@ On Metal (`gemma3_matches_references_metal` in `crates/rllm-backend-metal/tests/
 
 | model | device | test | llama.cpp t/s | rllm t/s | rllm / llama.cpp |
 | --- | --- | --- | ---: | ---: | ---: |
-| gemma-3-1b-it-Q8_0 | metal | pp128 | 1,946 | 1,880 | 0.97x |
-| gemma-3-1b-it-Q8_0 | metal | pp512 | 2,153 | 2,052 | 0.95x |
+| gemma-3-1b-it-Q8_0 | metal | pp128 | 1,949 | 1,924 | 0.99x |
+| gemma-3-1b-it-Q8_0 | metal | pp512 | 2,148 | 2,122 | 0.99x |
 | gemma-3-1b-it-Q8_0 | metal | tg128 | 83 | 82 | 0.99x |
-| gemma-3-1b-it-Q8_0 | metal | pp512 @ d2048 | 2,036 | 1,837 | 0.90x |
-| gemma-3-1b-it-Q8_0 | metal | tg128 @ d2048 | 80 | 79 | 0.99x |
+| gemma-3-1b-it-Q8_0 | metal | pp512 @ d2048 | 2,034 | 1,985 | 0.98x |
+| gemma-3-1b-it-Q8_0 | metal | tg128 @ d2048 | 82 | 79 | 0.96x |
 
-The prompt gap is the 256-wide prefill attention: running it as two 128-column halves (each recomputing the scores) cut its time from about 26 to 17 ms per 512-token pass, but it is still about half as fast per FLOP as with 128-wide heads. Decode uses the split-K matrix-vector kernel (`mvs_q8_0`) on tall matrices with 1024- to 2047-wide rows (Gemma's 13,824 x 1,152 gate/up, the LM heads), which took Gemma decode from 79 to 82 t/s and Qwen3-0.6B from 126 to 133 t/s.
+The prompt rows are after PR #44, which reworked the prefill attention kernel for 256-wide heads. In #43 each 256-wide head ran as two threadgroups, each computing half of the output columns and recomputing all the scores. Now one threadgroup of eight simdgroups (4 row groups × 2 column halves) computes each score once, split over the head dimensions, and stages K and V once. Attention time per Gemma pass (M4, measured by skipping the kernel):
+
+| | 512 tokens | 512 tokens @ d2048 |
+| --- | ---: | ---: |
+| #43 (two threadgroups, recomputed scores) | 17.2 ms | 45.0 ms |
+| #44 (one threadgroup, shared scores) | 9.4 ms | 24.2 ms |
+
+Before the change, an ablation at 512 tokens attributed 7.3 ms to the score products, 2.8 ms to P×V and 6.0 ms to K/V loads. Padding the staged rows against bank conflicts saved 2%. The same two-part layout for 64- and 128-wide heads was 0–2% slower, so those keep one part. Interleaved A/B against #43: Gemma pp512 +3.4%, pp512 @ d2048 +8.1%; Qwen3, Qwen2.5, Llama 3.2 1B and SmolLM2 within ±1% (including at d2048). Decode uses the split-K matrix-vector kernel (`mvs_q8_0`) on tall matrices with 1024- to 2047-wide rows (Gemma's 13,824 x 1,152 gate/up, the LM heads), which took Gemma decode from 79 to 82 t/s and Qwen3-0.6B from 126 to 133 t/s.
 
 ### Head-to-head on an Apple M4 (latest)
 
