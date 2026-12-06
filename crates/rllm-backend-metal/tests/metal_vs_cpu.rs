@@ -246,34 +246,36 @@ fn metal_matches_cpu_q4_k_q6_k_mixed() {
     check(DType::Q4_K, 1e-4, 1e-3);
 }
 
-/// Qwen-style attention: 64-wide heads with 2 query heads (query width 128 > hidden 64),
-/// Q/K/V biases (Qwen2) and per-head Q/K RMSNorms (Qwen3), Q8_0 weights.
+/// Qwen-style attention: 64- and 128-wide heads with 2 query heads (query width > hidden
+/// 64), Q/K/V biases (Qwen2) and per-head Q/K RMSNorms (Qwen3), Q8_0 weights.
 #[test]
 fn metal_matches_cpu_qwen_attention() {
-    let make = || {
-        let cfg = LlamaConfig {
-            attention_head_dim: Some(64),
-            ..config()
+    for hd in [64, 128] {
+        let make = || {
+            let cfg = LlamaConfig {
+                attention_head_dim: Some(hd),
+                ..config()
+            };
+            let (q_dim, kv_dim) = (cfg.q_dim(), cfg.num_key_value_heads * hd);
+            let mut m = model_with(cfg, config_k(), DType::Q8_0);
+            let vec = |len: usize, seed: usize, base: f32| {
+                let v: Vec<f32> = (0..len)
+                    .map(|i| base + (((i * 31 + seed * 17) % 41) as f32 / 41.0 - 0.5))
+                    .collect();
+                Some(Tensor::from_f32(&v, rllm_core::shape::Shape::new(vec![len]), Device::Cpu).unwrap())
+            };
+            for (i, l) in m.layers.iter_mut().enumerate() {
+                let a = &mut l.self_attn;
+                a.q_bias = vec(q_dim, 5 * i + 1, 0.0);
+                a.k_bias = vec(kv_dim, 5 * i + 2, 0.0);
+                a.v_bias = vec(kv_dim, 5 * i + 3, 0.0);
+                a.q_norm = vec(hd, 5 * i + 4, 1.0);
+                a.k_norm = vec(hd, 5 * i + 5, 1.0);
+            }
+            m
         };
-        let (q_dim, kv_dim, hd) = (cfg.q_dim(), cfg.num_key_value_heads * 64, 64);
-        let mut m = model_with(cfg, config_k(), DType::Q8_0);
-        let vec = |len: usize, seed: usize, base: f32| {
-            let v: Vec<f32> = (0..len)
-                .map(|i| base + (((i * 31 + seed * 17) % 41) as f32 / 41.0 - 0.5))
-                .collect();
-            Some(Tensor::from_f32(&v, rllm_core::shape::Shape::new(vec![len]), Device::Cpu).unwrap())
-        };
-        for (i, l) in m.layers.iter_mut().enumerate() {
-            let a = &mut l.self_attn;
-            a.q_bias = vec(q_dim, 5 * i + 1, 0.0);
-            a.k_bias = vec(kv_dim, 5 * i + 2, 0.0);
-            a.v_bias = vec(kv_dim, 5 * i + 3, 0.0);
-            a.q_norm = vec(hd, 5 * i + 4, 1.0);
-            a.k_norm = vec(hd, 5 * i + 5, 1.0);
-        }
-        m
-    };
-    check_model(&make, "qwen-style Q8_0", 1e-4, 1e-3);
+        check_model(&make, &format!("qwen-style Q8_0, head dim {hd}"), 1e-4, 1e-3);
+    }
 }
 
 /// Prefix reuse on Metal: a sequence whose first two KV blocks were written by another

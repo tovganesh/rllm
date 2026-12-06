@@ -50,11 +50,21 @@ Throughput on the M4 (`bench_vs_llamacpp.py --reps 5`, 4 CPU threads):
 | Qwen2.5-0.5B-Instruct-Q8_0 | metal | pp128 | 3,718 | 3,742 | 1.01x |
 | Qwen2.5-0.5B-Instruct-Q8_0 | metal | pp512 | 4,021 | 4,093 | 1.02x |
 | Qwen2.5-0.5B-Instruct-Q8_0 | metal | tg128 | 157 | 156 | 0.99x |
-| Qwen3-0.6B-Q8_0 | metal | pp128 | 2,883 | 2,807 | 0.97x |
-| Qwen3-0.6B-Q8_0 | metal | pp512 | 3,022 | 2,652 | 0.88x |
+| Qwen3-0.6B-Q8_0 | metal | pp128 | 2,868 | 2,938 | 1.02x |
+| Qwen3-0.6B-Q8_0 | metal | pp512 | 3,010 | 3,031 | 1.01x |
 | Qwen3-0.6B-Q8_0 | metal | tg128 | 128 | 130 | 1.02x |
 
-Qwen3 on Metal at 512 tokens (0.88x) is the one gap; its 128-wide heads make prefill attention a larger share of the pass than in the other models.
+The Qwen3 Metal prompt rows are after PR #41. Before it, Qwen3 on Metal ran at 0.97x (pp128) and 0.88x (pp512). Its 128-wide heads made the prefill attention kernel about 2.5 times slower per FLOP than with 64-wide heads, for two reasons. Each simdgroup kept 16 Q fragments and 16 output fragments in registers, which limited how many threads were in flight. Each threadgroup also used 23 KB of threadgroup memory. The kernel now reads Q fragments from device memory as it needs them, stages K and then V through one shared buffer, and writes its output one 8×8 fragment at a time instead of through a 16 KB staging area (15 KB in all at 128 wide). Interleaved A/B on the M4, Metal:
+
+| model | test | before t/s | after t/s | change | llama.cpp t/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B-Q8_0 | pp128 | 2,789 | 2,938 | +5.4% | 2,868 |
+| Qwen3-0.6B-Q8_0 | pp512 | 2,628 | 3,031 | +15.3% | 3,010 |
+| Qwen3-0.6B-Q8_0 | pp512 @ d2048 | 1,063 | 1,882 | +77% | 1,888 |
+| Llama-3.2-1B-Instruct-Q8_0 (64-wide heads) | pp512 | 1,603 | 1,603 | 0.0% | 1,646 |
+| Llama-3.2-1B-Instruct-Q8_0 | pp512 @ d2048 | 1,355 | 1,353 | −0.2% | 1,379 |
+| Qwen2.5-0.5B-Instruct-Q8_0 | pp512 | 4,082 | 4,090 | +0.2% | — |
+| SmolLM2-135M-Instruct-Q8_0 | pp512 | 11,650 | 11,623 | −0.2% | — |
 
 ### Gemma 3 (`gemma3` architecture, CPU)
 
