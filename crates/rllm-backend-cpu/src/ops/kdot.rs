@@ -1,8 +1,8 @@
-//! Native dot products for the K-quant formats `Q4_K` and `Q6_K`.
+//! Native dot products for the K-quant formats `Q4_K`, `Q5_K` and `Q6_K`.
 //!
 //! As in llama.cpp, activations are quantized to `Q8_K`: 256-value super-blocks with
 //! an f32 scale and per-16-value sums (`bsums`). The sums let the per-sub-block offsets
-//! of the weights (`Q4_K` mins, `Q6_K`'s `-32`) be applied once per sub-block instead
+//! of the weights (`Q4_K` / `Q5_K` mins, `Q6_K`'s `-32`) be applied once per sub-block instead
 //! of per value:
 //!
 //! `dot = d_a · (d_w · Σ_j sc_j · Σ_l q_l·a_l − dmin_w · Σ_j m_j · Σ_l a_l)`
@@ -17,8 +17,23 @@ use half::f16;
 pub const QK_K: usize = 256;
 /// Bytes of one `Q4_K` super-block.
 pub const Q4_K_BYTES: usize = 144;
+/// Bytes of one `Q5_K` super-block: `Q4_K`'s scales, then the 32 bytes of fifth bits
+/// (`qh`), then the 128 bytes of nibbles.
+pub const Q5_K_BYTES: usize = 176;
 /// Bytes of one `Q6_K` super-block.
 pub const Q6_K_BYTES: usize = 210;
+
+/// `(bytes per super-block, offset of the nibbles)` of `Q4_K` (`Q5 = false`) or `Q5_K`.
+/// `Q5_K` stores the fifth bit of value `64j + l` (`j < 4`, `l < 32`) in bit `2j` of
+/// `qh[l]` for the low nibble of `qs[32j + l]`, and bit `2j + 1` for the high nibble.
+#[inline(always)]
+pub(crate) const fn k45_layout(q5: bool) -> (usize, usize) {
+    if q5 {
+        (Q5_K_BYTES, 48)
+    } else {
+        (Q4_K_BYTES, 16)
+    }
+}
 
 /// Rows of activations quantized to `Q8_K` super-blocks.
 #[derive(Debug, Clone, Default)]
@@ -113,14 +128,30 @@ pub fn vec_dot_q4_k_q8_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) ->
     #[cfg(target_arch = "aarch64")]
     if has_dotprod() {
         // SAFETY: dotprod detected at runtime; slice lengths are asserted inside.
-        return unsafe { neon::dot_q4_k(w, a, off, nb) };
+        return unsafe { neon::dot_q45_k::<false>(w, a, off, nb) };
     }
     #[cfg(target_arch = "x86_64")]
     if super::x86::has_avx2() {
         // SAFETY: AVX2/FMA/F16C detected at run time; the kernel asserts its bounds.
-        return unsafe { super::x86::dot_q4_k(w, a, off, nb) };
+        return unsafe { super::x86::dot_q45_k::<false>(w, a, off, nb) };
     }
-    scalar_dot_q4_k_q8_k(w, a, off, nb)
+    scalar_dot_q45_k_q8_k::<false>(w, a, off, nb)
+}
+
+/// Dot product of one `Q5_K` row with activation super-blocks `off..off + nb`.
+#[inline]
+pub fn vec_dot_q5_k_q8_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if has_dotprod() {
+        // SAFETY: as above.
+        return unsafe { neon::dot_q45_k::<true>(w, a, off, nb) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if super::x86::has_avx2() {
+        // SAFETY: AVX2/FMA/F16C detected at run time; the kernel asserts its bounds.
+        return unsafe { super::x86::dot_q45_k::<true>(w, a, off, nb) };
+    }
+    scalar_dot_q45_k_q8_k::<true>(w, a, off, nb)
 }
 
 /// Dot product of one `Q6_K` row with activation super-blocks `off..off + nb`.
@@ -146,14 +177,30 @@ pub fn dot_q4_k_rows<const R: usize>(w: &[u8], a: &Q8KActivations, offs: [usize;
     #[cfg(target_arch = "aarch64")]
     if has_dotprod() {
         // SAFETY: dotprod detected at runtime; slice lengths are asserted inside.
-        return unsafe { neon::dot_q4_k_rows(w, a, offs, nb) };
+        return unsafe { neon::dot_q45_k_rows::<R, false>(w, a, offs, nb) };
     }
     #[cfg(target_arch = "x86_64")]
     if super::x86::has_avx2() {
         // SAFETY: AVX2/FMA/F16C detected at run time; the kernel asserts its bounds.
-        return unsafe { super::x86::dot_q4_k_rows(w, a, offs, nb) };
+        return unsafe { super::x86::dot_q45_k_rows::<R, false>(w, a, offs, nb) };
     }
     std::array::from_fn(|r| vec_dot_q4_k_q8_k(w, a, offs[r], nb))
+}
+
+/// Dot products of one `Q5_K` row with `R` activation rows (see [`dot_q4_k_rows`]).
+#[inline]
+pub fn dot_q5_k_rows<const R: usize>(w: &[u8], a: &Q8KActivations, offs: [usize; R], nb: usize) -> [f32; R] {
+    #[cfg(target_arch = "aarch64")]
+    if has_dotprod() {
+        // SAFETY: as above.
+        return unsafe { neon::dot_q45_k_rows::<R, true>(w, a, offs, nb) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if super::x86::has_avx2() {
+        // SAFETY: AVX2/FMA/F16C detected at run time; the kernel asserts its bounds.
+        return unsafe { super::x86::dot_q45_k_rows::<R, true>(w, a, offs, nb) };
+    }
+    std::array::from_fn(|r| vec_dot_q5_k_q8_k(w, a, offs[r], nb))
 }
 
 /// Dot products of one `Q6_K` row with `R` activation rows (see [`dot_q4_k_rows`]).
@@ -174,11 +221,24 @@ pub fn dot_q6_k_rows<const R: usize>(w: &[u8], a: &Q8KActivations, offs: [usize;
 
 /// Portable reference implementation of [`vec_dot_q4_k_q8_k`].
 pub fn scalar_dot_q4_k_q8_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
+    scalar_dot_q45_k_q8_k::<false>(w, a, off, nb)
+}
+
+/// Portable reference implementation of [`vec_dot_q5_k_q8_k`].
+pub fn scalar_dot_q5_k_q8_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
+    scalar_dot_q45_k_q8_k::<true>(w, a, off, nb)
+}
+
+fn scalar_dot_q45_k_q8_k<const Q5: bool>(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
+    let (bytes, qs_off) = k45_layout(Q5);
     let mut sum = 0f32;
     for i in 0..nb {
-        let blk = &w[i * Q4_K_BYTES..(i + 1) * Q4_K_BYTES];
+        let blk = &w[i * bytes..(i + 1) * bytes];
         let (scales, mins) = q4_k_scales_mins(&blk[4..16]);
-        let qs = &blk[16..];
+        let qs = &blk[qs_off..];
+        let qh = &blk[16..48];
+        // Fifth bit (worth 16) of the low / high nibble of byte `t` of chunk `j`.
+        let high = |t: usize, bit: usize| if Q5 { (((qh[t] >> bit) & 1) << 4) as i32 } else { 0 };
         let aq = &a.qs[(off + i) * QK_K..(off + i + 1) * QK_K];
         let bs = &a.bsums[(off + i) * 16..(off + i + 1) * 16];
         let mut isum = 0i32;
@@ -186,8 +246,8 @@ pub fn scalar_dot_q4_k_q8_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize)
             let q = &qs[j * 32..j * 32 + 32];
             let (lo, hi): (i32, i32) = (0..32).fold((0, 0), |(l, h), t| {
                 (
-                    l + (q[t] & 0x0F) as i32 * aq[j * 64 + t] as i32,
-                    h + (q[t] >> 4) as i32 * aq[j * 64 + 32 + t] as i32,
+                    l + ((q[t] & 0x0F) as i32 + high(t, 2 * j)) * aq[j * 64 + t] as i32,
+                    h + ((q[t] >> 4) as i32 + high(t, 2 * j + 1)) * aq[j * 64 + 32 + t] as i32,
                 )
             });
             isum += lo * scales[2 * j] as i32 + hi * scales[2 * j + 1] as i32;
@@ -247,16 +307,18 @@ mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    pub unsafe fn dot_q4_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
-        assert!(w.len() >= nb * Q4_K_BYTES && a.qs.len() >= (off + nb) * QK_K);
+    pub unsafe fn dot_q45_k<const Q5: bool>(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
+        let (bytes, qs_off) = k45_layout(Q5);
+        assert!(w.len() >= nb * bytes && a.qs.len() >= (off + nb) * QK_K);
         let m4 = vdupq_n_u8(0x0F);
+        let (one, two) = (vdupq_n_u8(1), vdupq_n_u8(2));
         let mut sumf = 0f32;
         for i in 0..nb {
-            let blk = w.as_ptr().add(i * Q4_K_BYTES);
+            let blk = w.as_ptr().add(i * bytes);
             let bs = a.bsums.as_ptr().add((off + i) * 16);
             let da = a.d[off + i];
-            let d = da * f16_at(w, i * Q4_K_BYTES);
-            let dmin = da * f16_at(w, i * Q4_K_BYTES + 2);
+            let d = da * f16_at(w, i * bytes);
+            let dmin = da * f16_at(w, i * bytes + 2);
             let (scales, mins) = q4_k_scales_mins(std::slice::from_raw_parts(blk.add(4), 12));
 
             // Σ_j m_j · (sum of the 32 activations of sub-block j).
@@ -268,25 +330,37 @@ mod neon {
             );
             sumf -= dmin * vaddvq_s32(prod) as f32;
 
-            let mut q4 = blk.add(16);
+            let mut q4 = blk.add(qs_off);
             let mut q8 = a.qs.as_ptr().add((off + i) * QK_K);
             let mut sumi = vdupq_n_s32(0);
+            // Q5_K fifth bits, shifted right by 2 per chunk.
+            let (mut qh0, mut qh1) = if Q5 {
+                (vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32)))
+            } else {
+                (vdupq_n_u8(0), vdupq_n_u8(0))
+            };
             for j in 0..4 {
                 let b0 = vld1q_u8(q4);
                 let b1 = vld1q_u8(q4.add(16));
                 q4 = q4.add(32);
+                let (mut l0, mut l1) = (vandq_u8(b0, m4), vandq_u8(b1, m4));
+                let (mut h0, mut h1) = (vshrq_n_u8::<4>(b0), vshrq_n_u8::<4>(b1));
+                if Q5 {
+                    l0 = vorrq_u8(l0, vshlq_n_u8::<4>(vandq_u8(qh0, one)));
+                    l1 = vorrq_u8(l1, vshlq_n_u8::<4>(vandq_u8(qh1, one)));
+                    h0 = vorrq_u8(h0, vshlq_n_u8::<3>(vandq_u8(qh0, two)));
+                    h1 = vorrq_u8(h1, vshlq_n_u8::<3>(vandq_u8(qh1, two)));
+                    qh0 = vshrq_n_u8::<2>(qh0);
+                    qh1 = vshrq_n_u8::<2>(qh1);
+                }
                 let lo = sdot(
-                    sdot(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(b0, m4)), vld1q_s8(q8)),
-                    vreinterpretq_s8_u8(vandq_u8(b1, m4)),
+                    sdot(vdupq_n_s32(0), vreinterpretq_s8_u8(l0), vld1q_s8(q8)),
+                    vreinterpretq_s8_u8(l1),
                     vld1q_s8(q8.add(16)),
                 );
                 let hi = sdot(
-                    sdot(
-                        vdupq_n_s32(0),
-                        vreinterpretq_s8_u8(vshrq_n_u8::<4>(b0)),
-                        vld1q_s8(q8.add(32)),
-                    ),
-                    vreinterpretq_s8_u8(vshrq_n_u8::<4>(b1)),
+                    sdot(vdupq_n_s32(0), vreinterpretq_s8_u8(h0), vld1q_s8(q8.add(32))),
+                    vreinterpretq_s8_u8(h1),
                     vld1q_s8(q8.add(48)),
                 );
                 q8 = q8.add(64);
@@ -390,14 +464,21 @@ mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    pub unsafe fn dot_q4_k_rows<const R: usize>(w: &[u8], a: &Q8KActivations, offs: [usize; R], nb: usize) -> [f32; R] {
-        check_rows(w, Q4_K_BYTES, a, &offs, nb);
+    pub unsafe fn dot_q45_k_rows<const R: usize, const Q5: bool>(
+        w: &[u8],
+        a: &Q8KActivations,
+        offs: [usize; R],
+        nb: usize,
+    ) -> [f32; R] {
+        let (bytes, qs_off) = k45_layout(Q5);
+        check_rows(w, bytes, a, &offs, nb);
         let m4 = vdupq_n_u8(0x0F);
+        let (one, two) = (vdupq_n_u8(1), vdupq_n_u8(2));
         let mut sumf = [0f32; R];
         for i in 0..nb {
-            let blk = w.as_ptr().add(i * Q4_K_BYTES);
-            let dw = f16_at(w, i * Q4_K_BYTES);
-            let dmw = f16_at(w, i * Q4_K_BYTES + 2);
+            let blk = w.as_ptr().add(i * bytes);
+            let dw = f16_at(w, i * bytes);
+            let dmw = f16_at(w, i * bytes + 2);
             let (scales, mins) = q4_k_scales_mins(std::slice::from_raw_parts(blk.add(4), 12));
             let mins = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mins.as_ptr())));
             let mut sumi = [vdupq_n_s32(0); R];
@@ -410,13 +491,26 @@ mod neon {
                 );
                 sumf[r] -= a.d[offs[r] + i] * dmw * vaddvq_s32(prod) as f32;
             }
+            let (mut qh0, mut qh1) = if Q5 {
+                (vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32)))
+            } else {
+                (vdupq_n_u8(0), vdupq_n_u8(0))
+            };
             for j in 0..4 {
-                let b0 = vld1q_u8(blk.add(16 + 32 * j));
-                let b1 = vld1q_u8(blk.add(32 + 32 * j));
-                let l0 = vreinterpretq_s8_u8(vandq_u8(b0, m4));
-                let l1 = vreinterpretq_s8_u8(vandq_u8(b1, m4));
-                let h0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(b0));
-                let h1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(b1));
+                let b0 = vld1q_u8(blk.add(qs_off + 32 * j));
+                let b1 = vld1q_u8(blk.add(qs_off + 16 + 32 * j));
+                let (mut l0, mut l1) = (vandq_u8(b0, m4), vandq_u8(b1, m4));
+                let (mut h0, mut h1) = (vshrq_n_u8::<4>(b0), vshrq_n_u8::<4>(b1));
+                if Q5 {
+                    l0 = vorrq_u8(l0, vshlq_n_u8::<4>(vandq_u8(qh0, one)));
+                    l1 = vorrq_u8(l1, vshlq_n_u8::<4>(vandq_u8(qh1, one)));
+                    h0 = vorrq_u8(h0, vshlq_n_u8::<3>(vandq_u8(qh0, two)));
+                    h1 = vorrq_u8(h1, vshlq_n_u8::<3>(vandq_u8(qh1, two)));
+                    qh0 = vshrq_n_u8::<2>(qh0);
+                    qh1 = vshrq_n_u8::<2>(qh1);
+                }
+                let (l0, l1) = (vreinterpretq_s8_u8(l0), vreinterpretq_s8_u8(l1));
+                let (h0, h1) = (vreinterpretq_s8_u8(h0), vreinterpretq_s8_u8(h1));
                 let (s0, s1) = (scales[2 * j] as i32, scales[2 * j + 1] as i32);
                 for r in 0..R {
                     let q8 = a.qs.as_ptr().add((offs[r] + i) * QK_K + 64 * j);
@@ -524,7 +618,7 @@ mod tests {
             assert_eq!(round_ties_even_small(x), x.round_ties_even(), "{x}");
         }
     }
-    use crate::ops::quant::{dequantize_q4_k, dequantize_q6_k};
+    use crate::ops::quant::{dequantize_q4_k, dequantize_q5_k, dequantize_q6_k};
 
     fn data(n: usize, seed: usize) -> Vec<f32> {
         (0..n)
@@ -601,6 +695,16 @@ mod tests {
                 dense,
             );
 
+            let w5 = random_blocks(nb, Q5_K_BYTES, &[0, 2], 17 + nb as u64);
+            dequantize_q5_k(&w5, &mut wd);
+            let dense: f32 = wd.iter().zip(&x).map(|(p, q)| p * q).sum();
+            check(
+                "q5_k",
+                vec_dot_q5_k_q8_k(&w5, &a, 0, nb),
+                scalar_dot_q5_k_q8_k(&w5, &a, 0, nb),
+                dense,
+            );
+
             let w6 = random_blocks(nb, Q6_K_BYTES, &[208], 23 + nb as u64);
             dequantize_q6_k(&w6, &mut wd);
             let dense: f32 = wd.iter().zip(&x).map(|(p, q)| p * q).sum();
@@ -610,6 +714,34 @@ mod tests {
                 scalar_dot_q6_k_q8_k(&w6, &a, 0, nb),
                 dense,
             );
+        }
+    }
+    /// The multi-row kernels against the scalar single-row reference, for activation
+    /// rows at different super-block offsets.
+    #[test]
+    fn k_quant_row_kernels_match_scalar() {
+        let nb = 2;
+        let x = data(4 * nb * QK_K, 9);
+        let a = quantize_q8_k(&x);
+        let offs = [0, 3 * nb, nb, 2 * nb];
+        type Rows = fn(&[u8], &Q8KActivations, [usize; 4], usize) -> [f32; 4];
+        type Scalar = fn(&[u8], &Q8KActivations, usize, usize) -> f32;
+        let cases: [(&str, usize, &[usize], Rows, Scalar); 3] = [
+            ("q4_k", Q4_K_BYTES, &[0, 2], dot_q4_k_rows::<4>, scalar_dot_q4_k_q8_k),
+            ("q5_k", Q5_K_BYTES, &[0, 2], dot_q5_k_rows::<4>, scalar_dot_q5_k_q8_k),
+            ("q6_k", Q6_K_BYTES, &[208], dot_q6_k_rows::<4>, scalar_dot_q6_k_q8_k),
+        ];
+        for (name, bytes, d_offsets, rows, scalar) in cases {
+            let w = random_blocks(nb, bytes, d_offsets, 31);
+            let got = rows(&w, &a, offs, nb);
+            for r in 0..4 {
+                let want = scalar(&w, &a, offs[r], nb);
+                assert!(
+                    (got[r] - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "{name} row {r}: {} vs {want}",
+                    got[r]
+                );
+            }
         }
     }
 }

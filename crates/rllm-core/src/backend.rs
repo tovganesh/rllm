@@ -31,7 +31,7 @@ pub trait Backend: Send + Sync + 'static {
     /// Linear layer without bias: `y[..., out] = x[..., in] · Wᵀ`.
     ///
     /// `w` is stored `[out_features, in_features]` and may be F32 or a block-quantized
-    /// type supported by the backend (on CPU: Q8_0, Q4_0, Q5_0, Q4_K, Q6_K and the
+    /// type supported by the backend (on CPU: Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K and the
     /// repacked Q4_0x4). Quantized weights are used directly, without materialising an
     /// F32 copy.
     fn linear(&self, x: &Tensor, w: &Tensor) -> Result<Tensor>;

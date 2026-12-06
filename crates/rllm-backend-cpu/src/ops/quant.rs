@@ -291,14 +291,25 @@ pub fn dequantize_q4_k(src: &[u8], out: &mut [f32]) {
 /// Quantizes `src` (length a multiple of 256) to `Q4_K` with a simple min/max fit per
 /// 32-value sub-block (not llama.cpp's error-minimising search). For tests and tools.
 pub fn quantize_f32_to_q4_k(src: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() / QK_K * 144);
+    quantize_f32_to_k45(src, false)
+}
+
+/// Quantizes `src` (length a multiple of 256) to `Q5_K`, fitted like
+/// [`quantize_f32_to_q4_k`] with 32 levels per sub-block. For tests and tools.
+pub fn quantize_f32_to_q5_k(src: &[f32]) -> Vec<u8> {
+    quantize_f32_to_k45(src, true)
+}
+
+fn quantize_f32_to_k45(src: &[f32], q5: bool) -> Vec<u8> {
+    let levels = if q5 { 31.0 } else { 15.0 };
+    let mut out = Vec::with_capacity(src.len() / QK_K * if q5 { 176 } else { 144 });
     for x in src.chunks_exact(QK_K) {
         let mut scales = [0f32; 8];
         let mut mins = [0f32; 8];
         for (j, sub) in x.chunks_exact(32).enumerate() {
             let lo = sub.iter().cloned().fold(f32::INFINITY, f32::min).min(0.0);
             let hi = sub.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            scales[j] = (hi - lo) / 15.0;
+            scales[j] = (hi - lo) / levels;
             mins[j] = -lo;
         }
         let max_sc = scales.iter().cloned().fold(0f32, f32::max);
@@ -327,22 +338,27 @@ pub fn quantize_f32_to_q4_k(src: &[f32]) -> Vec<u8> {
             }
         }
         let mut qs = [0u8; 128];
+        let mut qh = [0u8; 32];
         for j in 0..8 {
             let (sc, m) = scale_min_k4(j, &packed);
             let (step, off) = (df * sc, dminf * m);
             for l in 0..32 {
                 let q = if step > 0.0 {
-                    ((x[j * 32 + l] + off) / step).round().clamp(0.0, 15.0) as u8
+                    ((x[j * 32 + l] + off) / step).round().clamp(0.0, levels) as u8
                 } else {
                     0
                 };
                 let byte = &mut qs[(j / 2) * 32 + l];
-                *byte |= if j % 2 == 0 { q } else { q << 4 };
+                *byte |= if j % 2 == 0 { q & 0x0F } else { (q & 0x0F) << 4 };
+                qh[l] |= (q >> 4) << j;
             }
         }
         out.extend_from_slice(&d.to_le_bytes());
         out.extend_from_slice(&dmin.to_le_bytes());
         out.extend_from_slice(&packed);
+        if q5 {
+            out.extend_from_slice(&qh);
+        }
         out.extend_from_slice(&qs);
     }
     out
@@ -418,6 +434,15 @@ pub fn dequantize_q5_k(src: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Requantizes `Q5_K` data to `Q8_0` (via F32; lossy, one rounding per value).
+pub fn q5_k_to_q8_0(src: &[u8]) -> Vec<u8> {
+    let mut dense = vec![0f32; src.len() / 176 * QK_K];
+    dequantize_q5_k(src, &mut dense);
+    let mut out = vec![0u8; dense.len() / 32 * 34];
+    quantize_f32_to_q8_0(&dense, &mut out);
+    out
+}
+
 /// Dequantizes `Q6_K` super-blocks (256 values / 210 bytes) into `out`.
 pub fn dequantize_q6_k(src: &[u8], out: &mut [f32]) {
     for (block, y) in src.chunks_exact(210).zip(out.chunks_exact_mut(QK_K)) {
@@ -461,6 +486,7 @@ pub fn dequantize_into(dtype: rllm_core::dtype::DType, src: &[u8], out: &mut [f3
         DType::Q4_0 => dequantize_q4_0(src, out),
         DType::Q5_0 => dequantize_q5_0(src, out),
         DType::Q4_K => dequantize_q4_k(src, out),
+        DType::Q5_K => dequantize_q5_k(src, out),
         DType::Q6_K => dequantize_q6_k(src, out),
         other => {
             return Err(rllm_core::error::RllmError::UnsupportedOp {
@@ -612,6 +638,9 @@ mod dequant_tests {
         dequantize_q4_k(&quantize_f32_to_q4_k(&x), &mut y);
         let e4 = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(e4 < 0.2, "q4_k max error {e4}");
+        dequantize_q5_k(&quantize_f32_to_q5_k(&x), &mut y);
+        let e5 = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(e5 < e4 * 0.6, "q5_k max error {e5} (q4_k {e4})");
         dequantize_q6_k(&quantize_f32_to_q6_k(&x), &mut y);
         let e6 = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(e6 < 0.05, "q6_k max error {e6}");

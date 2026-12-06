@@ -418,6 +418,8 @@ pub enum QFormat {
     Q5_0,
     /// `Q4_K` weights, `Q8_K` activations.
     Q4K,
+    /// `Q5_K` weights, `Q8_K` activations.
+    Q5K,
     /// `Q6_K` weights, `Q8_K` activations.
     Q6K,
 }
@@ -431,6 +433,7 @@ impl QFormat {
             DType::Q4_0 => Self::Q4_0,
             DType::Q5_0 => Self::Q5_0,
             DType::Q4_K => Self::Q4K,
+            DType::Q5_K => Self::Q5K,
             DType::Q6_K => Self::Q6K,
             _ => return None,
         })
@@ -443,6 +446,7 @@ impl QFormat {
             Self::Q4_0 => (QK, Q4_0_BYTES),
             Self::Q5_0 => (QK, Q5_0_BYTES),
             Self::Q4K => (kdot::QK_K, kdot::Q4_K_BYTES),
+            Self::Q5K => (kdot::QK_K, kdot::Q5_K_BYTES),
             Self::Q6K => (kdot::QK_K, kdot::Q6_K_BYTES),
         }
     }
@@ -459,7 +463,7 @@ enum Acts {
 impl Acts {
     fn new(fmt: QFormat, x: &[f32]) -> Self {
         match fmt {
-            QFormat::Q4K | QFormat::Q6K => Acts::K(kdot::quantize_q8_k(x)),
+            QFormat::Q4K | QFormat::Q5K | QFormat::Q6K => Acts::K(kdot::quantize_q8_k(x)),
             // Per-block sums are only used by the Q4_0 four-row kernel.
             _ => Acts::Q8(quantize_activations_impl(x, fmt == QFormat::Q4_0)),
         }
@@ -473,6 +477,7 @@ impl Acts {
             (Acts::Q8(a), QFormat::Q4_0) => vec_dot_q4_0_q8(w, a, off, nb),
             (Acts::Q8(a), QFormat::Q5_0) => vec_dot_q5_0_q8(w, a, off, nb),
             (Acts::K(a), QFormat::Q4K) => kdot::vec_dot_q4_k_q8_k(w, a, off, nb),
+            (Acts::K(a), QFormat::Q5K) => kdot::vec_dot_q5_k_q8_k(w, a, off, nb),
             (Acts::K(a), QFormat::Q6K) => kdot::vec_dot_q6_k_q8_k(w, a, off, nb),
             _ => unreachable!("activation quantization does not match the weight format"),
         }
@@ -487,6 +492,7 @@ impl Acts {
             (Acts::Q8(a), QFormat::Q8_0) => dot_q8_0_rows(w, a, offs, nb),
             (Acts::Q8(a), QFormat::Q4_0) => dot_q4_0_rows(w, a, offs, nb),
             (Acts::K(a), QFormat::Q4K) => kdot::dot_q4_k_rows(w, a, offs, nb),
+            (Acts::K(a), QFormat::Q5K) => kdot::dot_q5_k_rows(w, a, offs, nb),
             (Acts::K(a), QFormat::Q6K) => kdot::dot_q6_k_rows(w, a, offs, nb),
             _ => offs.map(|o| self.dot(fmt, w, o, nb)),
         }
@@ -748,7 +754,9 @@ mod tests {
     /// weight row count) against per-row matrix-vector products.
     #[test]
     fn multi_row_kernels_match_per_row_gemv() {
-        use crate::ops::quant::{quantize_f32_to_q4_0, quantize_f32_to_q4_k, quantize_f32_to_q6_k};
+        use crate::ops::quant::{
+            quantize_f32_to_q4_0, quantize_f32_to_q4_k, quantize_f32_to_q5_k, quantize_f32_to_q6_k,
+        };
         let (n, k) = (38, 512);
         let wf = data(n * k, 5);
         let mut q4_0 = vec![0u8; n * k / QK * Q4_0_BYTES];
@@ -757,6 +765,7 @@ mod tests {
             (QFormat::Q8_0, q8_0_weights(&wf)),
             (QFormat::Q4_0, q4_0),
             (QFormat::Q4K, quantize_f32_to_q4_k(&wf)),
+            (QFormat::Q5K, quantize_f32_to_q5_k(&wf)),
             (QFormat::Q6K, quantize_f32_to_q6_k(&wf)),
         ] {
             // 40 and 300 rows take the blocked large-batch path (300 spans two blocks of

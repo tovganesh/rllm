@@ -19,8 +19,8 @@
 //! | GGUF type | Handling |
 //! | :--- | :--- |
 //! | `F32` | used directly |
-//! | `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K` | kept as stored for linear layers and the embedding table (native integer kernels) |
-//! | `Q4_1`, `Q5_1`, `Q5_K` | converted to `Q8_0` at load (F32 with `requantize_to_q8_0: false`) |
+//! | `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K` | kept as stored for linear layers and the embedding table (native integer kernels) |
+//! | `Q4_1`, `Q5_1` | converted to `Q8_0` at load (F32 with `requantize_to_q8_0: false`) |
 //! | `F16` | kept as F16 for linear / embedding weights (norms become F32) |
 //! | `BF16` | converted to F32 at load |
 //!
@@ -360,7 +360,7 @@ impl<B: Backend> LlamaModel<B> {
 }
 
 /// Loads a linear / embedding weight. Formats with native kernels (Q8_0, Q4_0, Q5_0,
-/// Q4_K, Q6_K, and F16 for 2-D weights) stay as stored; F32 and BF16 become F32; other
+/// Q4_K, Q5_K, Q6_K, and F16 for 2-D weights) stay as stored; F32 and BF16 become F32; other
 /// quantized formats become Q8_0 (or F32 when `requantize` is off).
 pub(crate) fn load_weight(g: &MappedGguf, name: &str, shape: &[usize], requantize: bool) -> Result<Tensor> {
     let info = g
@@ -430,6 +430,7 @@ fn native_dtype(ty: GgmlType) -> Option<DType> {
         GgmlType::Q4_0 => DType::Q4_0,
         GgmlType::Q5_0 => DType::Q5_0,
         GgmlType::Q4_K => DType::Q4_K,
+        GgmlType::Q5_K => DType::Q5_K,
         GgmlType::Q6_K => DType::Q6_K,
         _ => return None,
     })

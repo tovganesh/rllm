@@ -2,7 +2,9 @@
 #![cfg(target_os = "macos")]
 
 use rllm_backend_cpu::{
-    ops::quant::{quantize_f32_to_q4_0, quantize_f32_to_q4_k, quantize_f32_to_q6_k, quantize_f32_to_q8_0},
+    ops::quant::{
+        quantize_f32_to_q4_0, quantize_f32_to_q4_k, quantize_f32_to_q5_k, quantize_f32_to_q6_k, quantize_f32_to_q8_0,
+    },
     CpuBackend,
 };
 use rllm_backend_metal::MetalLlama;
@@ -43,6 +45,7 @@ fn quantize(t: &Tensor, dtype: DType) -> Tensor {
             }
         }
         DType::Q4_K => bytes = quantize_f32_to_q4_k(&data),
+        DType::Q5_K => bytes = quantize_f32_to_q5_k(&data),
         DType::Q6_K => bytes = quantize_f32_to_q6_k(&data),
         _ => unreachable!(),
     }
@@ -69,8 +72,8 @@ fn model(dtype: DType) -> LlamaModel<CpuBackend> {
 
 /// As [`model`] with explicit configs for the K-quant mix and the other formats.
 fn model_with(cfg: LlamaConfig, cfg_k: LlamaConfig, dtype: DType) -> LlamaModel<CpuBackend> {
-    if dtype == DType::Q4_K {
-        return model_k_mixed(cfg_k);
+    if matches!(dtype, DType::Q4_K | DType::Q5_K) {
+        return model_k_mixed(cfg_k, dtype);
     }
     let mut m = LlamaModel::new_seeded(cfg, Arc::new(CpuBackend), 11).unwrap();
     if dtype != DType::F32 {
@@ -95,11 +98,13 @@ fn model_with(cfg: LlamaConfig, cfg_k: LlamaConfig, dtype: DType) -> LlamaModel<
     m
 }
 
-/// Q4_K_M-like mix: Q4_K q/k/o/gate/up, Q6_K v/down and embeddings, so fused Q/K/V
-/// has mixed formats (two segments on Metal).
-fn model_k_mixed(cfg: LlamaConfig) -> LlamaModel<CpuBackend> {
+/// Q4_K_M-like mix: `main` (Q4_K or Q5_K) q/k/o/gate/up, Q6_K v/down and LM head, so
+/// fused Q/K/V has mixed formats (two segments on Metal). The embedding table is Q6_K
+/// for Q4_K and Q5_K for Q5_K (covering both embedding kernels).
+fn model_k_mixed(cfg: LlamaConfig, main: DType) -> LlamaModel<CpuBackend> {
     let mut m = LlamaModel::new_seeded(cfg, Arc::new(CpuBackend), 11).unwrap();
-    m.embed_tokens = quantize(&m.embed_tokens, DType::Q6_K);
+    let embed = if main == DType::Q5_K { DType::Q5_K } else { DType::Q6_K };
+    m.embed_tokens = quantize(&m.embed_tokens, embed);
     m.lm_head = quantize(&m.lm_head, DType::Q6_K);
     for l in &mut m.layers {
         for w in [
@@ -109,7 +114,7 @@ fn model_k_mixed(cfg: LlamaConfig) -> LlamaModel<CpuBackend> {
             &mut l.mlp.gate_proj,
             &mut l.mlp.up_proj,
         ] {
-            *w = quantize(w, DType::Q4_K);
+            *w = quantize(w, main);
         }
         for w in [&mut l.self_attn.v_proj, &mut l.mlp.down_proj] {
             *w = quantize(w, DType::Q6_K);
@@ -244,6 +249,11 @@ fn metal_matches_cpu_q4_0() {
 #[test]
 fn metal_matches_cpu_q4_k_q6_k_mixed() {
     check(DType::Q4_K, 1e-4, 1e-3);
+}
+
+#[test]
+fn metal_matches_cpu_q5_k_q6_k_mixed() {
+    check(DType::Q5_K, 1e-4, 1e-3);
 }
 
 /// Qwen-style attention: 64- and 128-wide heads with 2 query heads (query width > hidden
@@ -583,6 +593,7 @@ fn check_small_batches(cfg: LlamaConfig, cfg_k: LlamaConfig, ms: &[usize]) {
         ("q8_0", model(DType::Q8_0)),
         ("q4_0", model(DType::Q4_0)),
         ("q4_k/q6_k", model(DType::Q4_K)),
+        ("q5_k/q6_k", model(DType::Q5_K)),
     ];
     let mut worst = Vec::new();
     for (name, cpu) in models {

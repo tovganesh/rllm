@@ -24,6 +24,9 @@ pub enum DType {
     Q8_0,
     /// 5-bit block quantization (32 elements in 22 bytes: f16 scale, 32 high bits, 16 bytes of nibbles).
     Q5_0,
+    /// 5-bit K-quant (256-element super-blocks of 176 bytes: `Q4_K`'s scales, 32 bytes
+    /// of fifth bits, 128 bytes of nibbles).
+    Q5_K,
     /// 6-bit K-quant (256-element super-blocks of 210 bytes with 16 int8 sub-block scales).
     Q6_K,
     /// CPU-internal repacked `Q4_0`: groups of four rows with their blocks interleaved
@@ -63,6 +66,7 @@ impl DType {
             DType::Q4_K => 0,
             DType::Q8_0
             | DType::Q5_0
+            | DType::Q5_K
             | DType::Q6_K
             | DType::Q4_0x4
             | DType::Q8_0x8
@@ -80,6 +84,7 @@ impl DType {
                 | DType::Q4_K
                 | DType::Q8_0
                 | DType::Q5_0
+                | DType::Q5_K
                 | DType::Q6_K
                 | DType::Q4_0x4
                 | DType::Q8_0x8
@@ -97,6 +102,7 @@ impl DType {
             DType::Q6_K | DType::Q6_Kx8 => Some((256, 210)),
             DType::Q4_Kx8 => Some((256, 148)),
             DType::Q4_K => Some((256, 144)),
+            DType::Q5_K => Some((256, 176)),
             DType::Q8_0 | DType::Q8_0x8 => Some((32, 34)),
             _ => None,
         }
@@ -123,6 +129,7 @@ impl std::fmt::Display for DType {
             DType::I8 => write!(f, "i8"),
             DType::Q4_0 => write!(f, "q4_0"),
             DType::Q4_K => write!(f, "q4_k"),
+            DType::Q5_K => write!(f, "q5_k"),
             DType::Q8_0 => write!(f, "q8_0"),
             DType::Q5_0 => write!(f, "q5_0"),
             DType::Q6_K => write!(f, "q6_k"),

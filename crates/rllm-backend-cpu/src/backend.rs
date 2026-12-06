@@ -5,7 +5,7 @@ use crate::ops::{
     norm::rms_norm_f32,
     paged_attn::{paged_attention_kv_group, KvData},
     qdot::{gemv_quantized, linear_quantized, QFormat},
-    quant::{dequantize_into, gemv_q4_0_f32, gemv_q8_0_f32, q5_0_to_q8_0},
+    quant::{dequantize_into, gemv_q4_0_f32, gemv_q8_0_f32, q5_0_to_q8_0, q5_k_to_q8_0},
     repack::{dequantize_q4_0x4_group, dequantize_q4_0x4_row, gemm_q4_0x4, gemv_q4_0x4, has_i8mm, repack_q4_0},
     rope::rope_f32,
     softmax::softmax_inplace,
@@ -245,6 +245,8 @@ impl Backend for CpuBackend {
     /// faster than unpacking 5-bit values on an M4, at 34 instead of 22 bytes per block),
     /// and on x86_64 with AVX2 repacks `Q8_0` / `Q4_0` / `Q4_K` / `Q6_K` matrices with a
     /// multiple of 8 rows into the 8-row tile layouts (see [`crate::ops::tiles`]).
+    /// `Q5_K` has no tile layout: there it is requantized to `Q8_0` and tiled (as the
+    /// loader did before `Q5_K` had kernels); elsewhere it stays native.
     fn pack_weight(&self, w: &Tensor) -> Result<Option<Tensor>> {
         let dims = w.dims();
         if dims.len() != 2 || !dims[1].is_multiple_of(32) {
@@ -258,13 +260,14 @@ impl Backend for CpuBackend {
             DType::Q4_0 if cfg!(target_arch = "aarch64") && dims[0].is_multiple_of(4) => {
                 (DType::Q4_0x4, repack_q4_0(bytes()?, dims[0], dims[1]))
             }
-            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::Q4_K | DType::Q6_K
+            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::Q4_K | DType::Q5_K | DType::Q6_K
                 if x86_tiles()
                     && dims[0].is_multiple_of(tiles::GROUP)
                     && dims[1].is_multiple_of(w.dtype().block_info().map_or(1, |b| b.0)) =>
             {
                 let (src_dtype, src) = match w.dtype() {
                     DType::Q5_0 => (DType::Q8_0, q5_0_to_q8_0(bytes()?)),
+                    DType::Q5_K => (DType::Q8_0, q5_k_to_q8_0(bytes()?)),
                     d => (d, bytes()?.to_vec()),
                 };
                 tiles::pack(src_dtype, &src, dims[0], dims[1])

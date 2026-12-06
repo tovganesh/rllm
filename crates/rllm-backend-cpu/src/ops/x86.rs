@@ -12,7 +12,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use super::kdot::{Q8KActivations, Q4_K_BYTES, Q6_K_BYTES, QK_K};
+use super::kdot::{Q8KActivations, Q6_K_BYTES, QK_K};
 use super::qdot::{Q8Activations, QK};
 use half::f16;
 use std::arch::x86_64::*;
@@ -211,15 +211,28 @@ pub unsafe fn dot_q8_0_rows<const R: usize>(w: &[u8], a: &Q8Activations, offs: [
     out
 }
 
-/// One `Q4_K` weight row against `Q8_K` activation super-blocks `off..off + nb`.
+/// `Q5_K`'s fifth bits for chunk `j`, as 16 in the bytes of the low (`.0`) and high
+/// (`.1`) nibbles; `qh` holds the 32 `qh` bytes.
+#[inline(always)]
+unsafe fn q5_k_high(qh: __m256i, j: usize) -> (__m256i, __m256i) {
+    let one = _mm256_set1_epi8(1);
+    let s = _mm_cvtsi32_si128(2 * j as i32);
+    let lo = _mm256_and_si256(_mm256_srl_epi16(qh, s), one);
+    let hi = _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(2 * j as i32 + 1)), one);
+    (_mm256_slli_epi16::<4>(lo), _mm256_slli_epi16::<4>(hi))
+}
+
+/// One `Q4_K` (`Q5 = false`) or `Q5_K` weight row against `Q8_K` activation
+/// super-blocks `off..off + nb`.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_q4_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
-    assert!(w.len() >= nb * Q4_K_BYTES && a.qs.len() >= (off + nb) * QK_K && a.bsums.len() >= (off + nb) * 16);
+pub unsafe fn dot_q45_k<const Q5: bool>(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f32 {
+    let (bytes, qs_off) = super::kdot::k45_layout(Q5);
+    assert!(w.len() >= nb * bytes && a.qs.len() >= (off + nb) * QK_K && a.bsums.len() >= (off + nb) * 16);
     let m4 = _mm256_set1_epi8(0x0F);
     let mut acc = _mm256_setzero_ps();
     let mut acc_m = _mm_setzero_ps();
     for i in 0..nb {
-        let blk = w.as_ptr().add(i * Q4_K_BYTES);
+        let blk = w.as_ptr().add(i * bytes);
         let da = *a.d.get_unchecked(off + i);
         let d = da * f16_at(blk);
         let dmin = -da * f16_at(blk.add(2));
@@ -237,9 +250,14 @@ pub unsafe fn dot_q4_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f
 
         let sc128 = _mm256_castsi256_si128(mins_and_scales);
         let scales = _mm256_set_m128i(sc128, sc128);
-        let mut q4 = blk.add(16);
+        let mut q4 = blk.add(qs_off);
         let mut q8 = a.qs.as_ptr().add((off + i) * QK_K);
         let mut sumi = _mm256_setzero_si256();
+        let qh = if Q5 {
+            _mm256_loadu_si256(blk.add(16) as *const __m256i)
+        } else {
+            _mm256_setzero_si256()
+        };
         for j in 0..4 {
             // Broadcast 16-bit scale 2j (low nibbles) and 2j + 1 (high nibbles): bytes
             // 2s, 2s + 1 of each lane.
@@ -248,8 +266,13 @@ pub unsafe fn dot_q4_k(w: &[u8], a: &Q8KActivations, off: usize, nb: usize) -> f
             let scale_h = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(((sh + 1) << 8) | sh));
             let bits = _mm256_loadu_si256(q4 as *const __m256i);
             q4 = q4.add(32);
-            let q4l = _mm256_and_si256(bits, m4);
-            let q4h = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), m4);
+            let mut q4l = _mm256_and_si256(bits, m4);
+            let mut q4h = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), m4);
+            if Q5 {
+                let (hl, hh) = q5_k_high(qh, j as usize);
+                q4l = _mm256_or_si256(q4l, hl);
+                q4h = _mm256_or_si256(q4h, hh);
+            }
             let q8l = _mm256_loadu_si256(q8 as *const __m256i);
             let q8h = _mm256_loadu_si256(q8.add(32) as *const __m256i);
             q8 = q8.add(64);
@@ -454,18 +477,24 @@ pub unsafe fn dot_q4_0_rows<const R: usize>(w: &[u8], a: &Q8Activations, offs: [
     out
 }
 
-/// One `Q4_K` weight row against `R` `Q8_K` activation rows (super-blocks from
-/// `offs[r]`); each weight super-block is unpacked once for all rows.
+/// One `Q4_K` (`Q5 = false`) or `Q5_K` weight row against `R` `Q8_K` activation rows
+/// (super-blocks from `offs[r]`); each weight super-block is unpacked once for all rows.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot_q4_k_rows<const R: usize>(w: &[u8], a: &Q8KActivations, offs: [usize; R], nb: usize) -> [f32; R] {
-    assert!(w.len() >= nb * Q4_K_BYTES);
+pub unsafe fn dot_q45_k_rows<const R: usize, const Q5: bool>(
+    w: &[u8],
+    a: &Q8KActivations,
+    offs: [usize; R],
+    nb: usize,
+) -> [f32; R] {
+    let (bytes, qs_off) = super::kdot::k45_layout(Q5);
+    assert!(w.len() >= nb * bytes);
     for &o in &offs {
         assert!(a.qs.len() >= (o + nb) * QK_K && a.bsums.len() >= (o + nb) * 16 && a.d.len() >= o + nb);
     }
     let m4 = _mm256_set1_epi8(0x0F);
     let mut out = [0f32; R];
     for i in 0..nb {
-        let blk = w.as_ptr().add(i * Q4_K_BYTES);
+        let blk = w.as_ptr().add(i * bytes);
         let (dw, dmw) = (f16_at(blk), f16_at(blk.add(2)));
         let (scales, mins) = super::kdot::q4_k_scales_mins(std::slice::from_raw_parts(blk.add(4), 12));
         let mut sm = [0u8; 16];
@@ -476,13 +505,23 @@ pub unsafe fn dot_q4_k_rows<const R: usize>(w: &[u8], a: &Q8KActivations, offs: 
         let sc128 = _mm256_castsi256_si128(mins_and_scales);
         let scales = _mm256_set_m128i(sc128, sc128);
         let mut sumi = [_mm256_setzero_si256(); R];
+        let qh = if Q5 {
+            _mm256_loadu_si256(blk.add(16) as *const __m256i)
+        } else {
+            _mm256_setzero_si256()
+        };
         for j in 0..4 {
             let (sl, sh) = (4 * j as i16, 4 * j as i16 + 2);
             let scale_l = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(((sl + 1) << 8) | sl));
             let scale_h = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(((sh + 1) << 8) | sh));
-            let bits = _mm256_loadu_si256(blk.add(16 + 32 * j) as *const __m256i);
-            let q4l = _mm256_and_si256(bits, m4);
-            let q4h = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), m4);
+            let bits = _mm256_loadu_si256(blk.add(qs_off + 32 * j) as *const __m256i);
+            let mut q4l = _mm256_and_si256(bits, m4);
+            let mut q4h = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), m4);
+            if Q5 {
+                let (hl, hh) = q5_k_high(qh, j);
+                q4l = _mm256_or_si256(q4l, hl);
+                q4h = _mm256_or_si256(q4h, hh);
+            }
             for r in 0..R {
                 let q8 = a.qs.as_ptr().add((offs[r] + i) * QK_K + 64 * j);
                 let q8l = _mm256_loadu_si256(q8 as *const __m256i);
