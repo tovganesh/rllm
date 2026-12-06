@@ -1897,8 +1897,8 @@ kernel void attn_reduce(device const float* part [[buffer(0)]], device float* ou
 // in flight. The online softmax runs inside the simdgroup (4 lanes per row, shuffle
 // reductions); P (half) x V (half) accumulates into float output fragments, rescaled only
 // when a row's maximum grows by more than 8 in log space (lazy rescaling: probabilities
-// stay below e^8, safe in half). The output is normalised in registers and stored
-// directly. The head dimension is a template parameter so fragment arrays stay in
+// stay below e^8, safe in half). The output is normalised and written one 8x8 fragment
+// at a time through a small per-simdgroup buffer. The head dimension is a template parameter so fragment arrays stay in
 // registers. `KV` is dynamic threadgroup memory of KB * HD halves.
 constant constexpr uint ATTN_KB = 32;
 
@@ -2043,30 +2043,17 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     }
 
     if (sub == 0) return;
-    // Normalise (O = diag(1/l) O) and store: whole fragments straight to `out` for a full
-    // 8-row group, otherwise through Dbuf one fragment at a time.
-    for (uint j = 0; j < 2; ++j) {
-        const uint col = part * 2 + j;
-        Dbuf[sg][row * 8 + col] = (col == row && row < sub) ? 1.0f / l_row : 0.0f;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_float8x8 inv;
-    simdgroup_load(inv, Dbuf[sg], 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // Normalise and store one 8x8 fragment at a time through Dbuf. (Storing fragments
+    // straight to `out` after a diag(1/l) product gave wrong rows on CI's GPU.)
+    if (part == 0) Sbuf[sg][row] = l_row;
     device float* obase = out + ((ulong)(r0 + 8 * sg) * nq + head) * HD;
     const ulong ostride = (ulong)nq * HD;
     for (uint i = 0; i < ND; ++i) {
-        simdgroup_float8x8 o;
-        simdgroup_multiply(o, inv, O[i]);
-        if (sub == 8) {
-            simdgroup_store(o, obase + i * 8, ostride);
-        } else {
-            simdgroup_store(o, Dbuf[sg], 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = lane; idx < sub * 8; idx += 32)
-                obase[(idx / 8) * ostride + i * 8 + idx % 8] = Dbuf[sg][idx];
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        simdgroup_store(O[i], Dbuf[sg], 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = lane; idx < sub * 8; idx += 32)
+            obase[(idx / 8) * ostride + i * 8 + idx % 8] = Dbuf[sg][idx] / Sbuf[sg][idx / 8];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
