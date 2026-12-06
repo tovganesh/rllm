@@ -1926,6 +1926,9 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     const uint my_keys = sub ? pos[r0 + 8 * sg + sub - 1] + 1 : 0;
     const uint row = lane / 4, part = lane % 4;
     const uint my_pos = sub ? pos[r0 + 8 * sg + min(row, sub - 1)] : 0;
+    // Padding rows (row >= sub) read whatever is in the q buffer's slack, possibly NaN:
+    // they get zero probabilities, so their output rows stay exactly zero and the 8x8
+    // diagonal products (rescale, normalise) cannot carry a NaN into a real row.
 
     simdgroup_float8x8 O[ND];
     device const float* qbase = q + (ulong)(r0 + 8 * sg) * q_stride + head * HD;
@@ -1981,7 +1984,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             float mx = -INFINITY;
             for (uint j = 0; j < KL; ++j) {
                 const uint t = t0 + part * KL + j;
-                v[j] = (t <= my_pos) ? Sbuf[sg][row * KB + part * KL + j] * scale : -INFINITY;
+                v[j] = (row < sub && t <= my_pos) ? Sbuf[sg][row * KB + part * KL + j] * scale : -INFINITY;
                 mx = max(mx, v[j]);
             }
             mx = max(mx, simd_shuffle_xor(mx, 1));
@@ -2021,7 +2024,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
                 simdgroup_float8x8 df;
                 simdgroup_load(df, Dbuf[sg], 8);
                 for (uint i = 0; i < ND; ++i) {
-                    simdgroup_float8x8 t;   // not in place (see below)
+                    simdgroup_float8x8 t;
                     simdgroup_multiply(t, df, O[i]);
                     O[i] = t;
                 }
@@ -2044,7 +2047,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     // 8-row group, otherwise through Dbuf one fragment at a time.
     for (uint j = 0; j < 2; ++j) {
         const uint col = part * 2 + j;
-        Dbuf[sg][row * 8 + col] = (col == row) ? 1.0f / l_row : 0.0f;
+        Dbuf[sg][row * 8 + col] = (col == row && row < sub) ? 1.0f / l_row : 0.0f;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 inv;
@@ -2053,7 +2056,6 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     device float* obase = out + ((ulong)(r0 + 8 * sg) * nq + head) * HD;
     const ulong ostride = (ulong)nq * HD;
     for (uint i = 0; i < ND; ++i) {
-        // Not in place: an in-place product gives wrong results on some GPUs (CI's).
         simdgroup_float8x8 o;
         simdgroup_multiply(o, inv, O[i]);
         if (sub == 8) {
