@@ -13,7 +13,7 @@ use rllm_core::{
     storage::{CpuStorage, Storage},
     tensor::Tensor,
 };
-use rllm_models::{ForwardBatch, LanguageModel, LlamaConfig, LlamaModel};
+use rllm_models::{FfnActivation, ForwardBatch, LanguageModel, LlamaConfig, LlamaModel, ModelVariant};
 use std::sync::Arc;
 
 fn config() -> LlamaConfig {
@@ -348,14 +348,82 @@ fn metal_split_context_decode_matches_cpu() {
             variant: Default::default(),
             ..config()
         };
-        check_split_context_decode(cfg);
+        check_split_context_decode(cfg, |_| {});
+    }
+    // Gemma-style: 256-wide heads (GQA kernel, 4 query heads per KV head) and a 300-key
+    // sliding window on alternate layers, which spans several 256-key decode chunks and
+    // starts inside a 32-key prefill step.
+    let gemma = LlamaConfig {
+        hidden_size: 256,
+        num_attention_heads: 4,
+        num_key_value_heads: 1,
+        max_position_embeddings: 1024,
+        ..gemma_config(256, 300)
+    };
+    check_split_context_decode(gemma, gemma_norms);
+}
+
+/// Gemma-3-style configuration: GELU MLP, embedding and attention scales, a sliding
+/// window of `window` keys on layer 0 of every 2 with its own RoPE base.
+fn gemma_config(head_dim: usize, window: usize) -> LlamaConfig {
+    LlamaConfig {
+        attention_head_dim: Some(head_dim),
+        variant: ModelVariant {
+            ffn_activation: FfnActivation::GeluTanh,
+            embedding_scale: Some(1.7),
+            attention_scale: Some(0.11),
+            sliding_window: Some(window),
+            sliding_window_pattern: 2,
+            rope_theta_local: Some(37.0),
+        },
+        ..config()
     }
 }
 
-fn check_split_context_decode(cfg: LlamaConfig) {
+/// Seeded per-head Q/K norms and post-attention / post-MLP norms (Gemma 3).
+fn gemma_norms(m: &mut LlamaModel<CpuBackend>) {
+    let (h, hd) = (m.config.hidden_size, m.config.head_dim());
+    let vec = |len: usize, seed: usize| {
+        let v: Vec<f32> = (0..len)
+            .map(|i| 1.0 + (((i * 31 + seed * 17) % 41) as f32 / 41.0 - 0.5))
+            .collect();
+        Some(Tensor::from_f32(&v, rllm_core::shape::Shape::new(vec![len]), Device::Cpu).unwrap())
+    };
+    for (i, l) in m.layers.iter_mut().enumerate() {
+        l.self_attn.q_norm = vec(hd, 4 * i + 1);
+        l.self_attn.k_norm = vec(hd, 4 * i + 2);
+        l.attn_out_norm = vec(h, 4 * i + 3);
+        l.ffn_out_norm = vec(h, 4 * i + 4);
+    }
+}
+
+/// Gemma-style decoder (see [`gemma_config`]) at head dims 64 and 256, with an 8-key
+/// window (smaller than one 32-key step of the prefill attention kernel), Q8_0 weights.
+/// Looser bounds than the other models: the post-norms rescale the attention and MLP
+/// outputs to unit size, where in these seeded models they are otherwise tiny next to the
+/// embeddings, so the half-precision K/V staging of the prefill attention kernel (see
+/// `check`) shows up in the logits (and, through deeper layers' cached K/V, in decode).
+/// Measured: prefill 1.2-1.5e-3, decode up to 1.0e-3; without post-norms 3e-4 and 3e-5.
+/// A wrong window or activation gives differences of order 0.1-1.
+#[test]
+fn metal_matches_cpu_gemma_style() {
+    for hd in [64, 256] {
+        let make = || {
+            let mut m = model_with(gemma_config(hd, 8), config_k(), DType::Q8_0);
+            gemma_norms(&mut m);
+            m
+        };
+        assert_eq!(make().config.layer_window(0), Some(8));
+        assert_eq!(make().config.layer_window(1), None);
+        check_model(&make, &format!("gemma-style Q8_0, head dim {hd}"), 2e-3, 3e-3);
+    }
+}
+
+fn check_split_context_decode(cfg: LlamaConfig, prep: fn(&mut LlamaModel<CpuBackend>)) {
     let make = || {
         let mut m = LlamaModel::new_seeded(cfg.clone(), Arc::new(CpuBackend), 11).unwrap();
         m.kv_dtype = DType::F16;
+        prep(&mut m);
         m
     };
     let gpu = MetalLlama::from_cpu_model(&make()).unwrap();

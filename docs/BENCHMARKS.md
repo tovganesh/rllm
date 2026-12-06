@@ -66,7 +66,7 @@ The Qwen3 Metal prompt rows are after PR #41. Before it, Qwen3 on Metal ran at 0
 | Qwen2.5-0.5B-Instruct-Q8_0 | pp512 | 4,082 | 4,090 | +0.2% | — |
 | SmolLM2-135M-Instruct-Q8_0 | pp512 | 11,650 | 11,623 | −0.2% | — |
 
-### Gemma 3 (`gemma3` architecture, CPU)
+### Gemma 3 (`gemma3` architecture)
 
 Checked on gemma-3-1b-it Q8_0 (`gemma3_matches_references` in `crates/rllm-models/tests/real_model.rs`):
 
@@ -87,6 +87,18 @@ Throughput on the M4 CPU (`bench_vs_llamacpp.py --reps 3`, 4 threads):
 | gemma-3-1b-it-Q8_0 | cpu | pp128 | 536 | 586 | 1.09x |
 | gemma-3-1b-it-Q8_0 | cpu | pp512 | 479 | 604 | 1.26x |
 | gemma-3-1b-it-Q8_0 | cpu | tg128 | 65 | 76 | 1.16x |
+
+On Metal (`gemma3_matches_references_metal` in `crates/rllm-backend-metal/tests/real_model_metal.rs`), perplexity is 14.8835 at ctx 512 (+0.01% vs llama.cpp) and 13.6810 at ctx 1024 (0.00% vs the NumPy reference), and the four greedy completions are identical to llama.cpp's Metal backend. Throughput on the M4 GPU (`bench_vs_llamacpp.py --device metal`; the `@ d2048` rows with 2,048 tokens already in the cache, from `llama-bench -d` / `rllm bench --depth`):
+
+| model | device | test | llama.cpp t/s | rllm t/s | rllm / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: |
+| gemma-3-1b-it-Q8_0 | metal | pp128 | 1,946 | 1,880 | 0.97x |
+| gemma-3-1b-it-Q8_0 | metal | pp512 | 2,153 | 2,052 | 0.95x |
+| gemma-3-1b-it-Q8_0 | metal | tg128 | 83 | 82 | 0.99x |
+| gemma-3-1b-it-Q8_0 | metal | pp512 @ d2048 | 2,036 | 1,837 | 0.90x |
+| gemma-3-1b-it-Q8_0 | metal | tg128 @ d2048 | 80 | 79 | 0.99x |
+
+The prompt gap is the 256-wide prefill attention: running it as two 128-column halves (each recomputing the scores) cut its time from about 26 to 17 ms per 512-token pass, but it is still about half as fast per FLOP as with 128-wide heads. Decode uses the split-K matrix-vector kernel (`mvs_q8_0`) on tall matrices with 1024- to 2047-wide rows (Gemma's 13,824 x 1,152 gate/up, the LM heads), which took Gemma decode from 79 to 82 t/s and Qwen3-0.6B from 126 to 133 t/s.
 
 ### Head-to-head on an Apple M4 (latest)
 

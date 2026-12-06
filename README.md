@@ -45,7 +45,7 @@ Legend: ✅ implemented · 🟡 partial / prototype · ⛔ stub · 📋 planned 
 | Chat templates | ✅ | The model's Jinja template rendered with minijinja; ChatML fallback. |
 | Legacy word-list tokenizer | 🟡 | Only used by synthetic test models. |
 | Qwen2 / Qwen2.5 / Qwen3 (dense) architectures | ✅ | Q/K/V biases, per-head Q/K RMSNorm, head size independent of the hidden size, NeoX RoPE (Q/K weight rows reordered at load, so the kernels are unchanged). On Qwen2.5-0.5B and Qwen3-0.6B Q8_0, tokenizer and chat template match llama.cpp; perplexity is within 0.6% of llama.cpp on CPU and 0.02% on Metal; greedy output matches llama.cpp token-for-token on Metal, and on CPU llama.cpp's token is rllm's argmax or within 0.1 logits of it. |
-| Gemma 3 (text) architecture | 🚧 | CPU only (Metal reports it as unsupported). GELU-gated MLP, post-attention / post-MLP norms, embeddings × √hidden, per-head Q/K norms, 512-token sliding window on 5 of every 6 layers (own RoPE base). On gemma-3-1b-it Q8_0: perplexity within 0.02% of llama.cpp at 512 tokens, and within 0.03% of an independent NumPy reference (`scripts/gemma3_reference.py`) at 1,024 tokens, where the window truncates (llama.cpp's own Gemma 3 perplexity is 2.4% above that reference there). |
+| Gemma 3 (text) architecture | ✅ | CPU and Metal. GELU-gated MLP, post-attention / post-MLP norms, embeddings × √hidden, per-head Q/K norms, 512-token sliding window on 5 of every 6 layers (own RoPE base). On gemma-3-1b-it Q8_0: perplexity within 0.02% of llama.cpp at 512 tokens, and within 0.03% of an independent NumPy reference (`scripts/gemma3_reference.py`) at 1,024 tokens, where the window truncates (llama.cpp's own Gemma 3 perplexity is 2.4% above that reference there). Metal gives the same perplexities (+0.01% / 0.00%) and llama.cpp's Metal greedy completions exactly. |
 | Phi / Mistral-native / DeepSeek architectures | 📋 | |
 
 ### Scheduler
@@ -89,7 +89,7 @@ The P0 correctness issues found in the initial review (stride-ignoring matmul on
 
 Remaining limitations:
 
-1. **Only LLaMA, Qwen2/2.5, Qwen3 (dense) and Gemma 3 (text) GGUF models load** (byte-level BPE or SentencePiece tokenizers), and Gemma 3 runs on the CPU only. Gemma 2, Phi and mixture-of-experts models (e.g. Qwen3-MoE) are not supported yet.
+1. **Only LLaMA, Qwen2/2.5, Qwen3 (dense) and Gemma 3 (text) GGUF models load** (byte-level BPE or SentencePiece tokenizers). Gemma 2, Phi and mixture-of-experts models (e.g. Qwen3-MoE) are not supported yet.
 2. **Performance gaps (Apple M4).** CPU: decode is ahead of llama.cpp's default settings (1B: 1.2–1.3x; F16 files 1.87x) and at parity with llama.cpp at its best thread count. CPU prompt processing is ahead (1B 128-token prompts 1.19x; 1.3–3.3x at 512 tokens and at long context). Metal: decode 0.98–1.07x at short context and 0.96–1.02x at 2k–8k context, prompt processing 0.94–0.97x on Llama-3.2-1B and 1.01–1.10x on SmolLM2, 8–64-token batches at 0.96–1.08x, and 2–8 sequences decoding together at 0.97–1.16x (`rllm bench --parallel`). No CUDA backend; Metal runs only on macOS. See [BENCHMARKS](docs/BENCHMARKS.md).
 3. **Q5_K weights are converted to Q8_0** (no native kernel yet), and BF16 files use 2× their size (F32).
 4. **Small models rarely write `[n]` citations.** SmolLM2-135M answers correctly from the sources but usually without citation markers; the response then carries a warning. Dense thresholds are calibrated only for bge-small-en-v1.5 and all-MiniLM-L6-v2. The reranker is lexical, not a neural cross-encoder.

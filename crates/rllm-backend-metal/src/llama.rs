@@ -70,6 +70,10 @@ struct Layer {
     /// (see [`interleave_gate_up`]); otherwise `[gate | up]` row blocks.
     gu_interleaved: bool,
     down: Weight,
+    /// RMSNorm weights applied to the attention / MLP output before the residual add
+    /// (Gemma 3's post-norms).
+    attn_out_norm: Option<Buffer>,
+    ffn_out_norm: Option<Buffer>,
 }
 
 /// Rows per chunk of an interleaved gate/up weight (one half of a 64-row GEMM tile).
@@ -117,6 +121,10 @@ pub struct MetalLlama {
     layers: Vec<Layer>,
     cos: Buffer,
     sin: Buffer,
+    /// RoPE tables of the sliding-window layers when their base differs (Gemma 3).
+    local_rope: Option<(Buffer, Buffer)>,
+    /// Gate activation selector of the GLU kernels (`glu_gate`: 0 SiLU, 1 GELU-tanh).
+    act: u32,
     /// KV cache element type, `"f16"` or `"f32"` (kernel-name suffix).
     kv_type: &'static str,
     /// Split-K partial outputs (parts x tokens x rows floats; at most
@@ -130,6 +138,17 @@ const ATTN_TILE_ROWS: usize = 32;
 
 /// Keys per step of the prefill attention kernel (must match `ATTN_KB` in the shaders).
 const ATTN_KB: usize = 32;
+
+/// Threadgroups per (head, tile) of the prefill attention kernel, each writing a share
+/// of the output columns (`ATTN_DV` in the shaders): heads wider than 128 are split.
+fn attn_tile_parts(hd: usize) -> usize {
+    if hd > 128 {
+        hd / ATTN_TILE_DV_WIDE
+    } else {
+        1
+    }
+}
+const ATTN_TILE_DV_WIDE: usize = 128;
 
 /// Keys per threadgroup of the decode attention kernel; longer contexts are split over
 /// several threadgroups and combined. Swept on an M4 (Llama-3.2-1B, 2k/8k context):
@@ -156,16 +175,23 @@ fn mv_max_rows(kind: WKind) -> usize {
 
 /// Q8_0 rows of at least this many values use the split-K matrix-vector kernel
 /// (`mvs_q8_0`) for one activation row; shorter rows would leave most of its 8
-/// simdgroups idle.
+/// simdgroups idle (576-wide rows were 20% slower).
 const MV_SPLIT_MIN_COLS: usize = 2048;
+/// Rows from `MV_SPLIT_MIN_COLS_TALL` values also use it in matrices of at least
+/// `MV_SPLIT_MIN_ROWS` rows (M4, 1024- and 1152-wide rows: equal at 4096-6144 rows,
+/// 8-15% faster at 8192-13824 rows; 1-2% on 150k-260k-row LM heads; 10-20% slower
+/// below 2048 rows).
+const MV_SPLIT_MIN_COLS_TALL: usize = 1024;
+const MV_SPLIT_MIN_ROWS: usize = 4096;
 
 /// (kernel name, weight rows, threads) per threadgroup of the matrix-vector kernels;
 /// matches the shaders (`MVK_ROWS` for the K-quant single-row kernels, `MV8_SG` for
 /// `mvs_q8_0`).
-fn mv_kernel(kind: WKind, m: usize, cols: usize) -> (String, u64, u64) {
+fn mv_kernel(kind: WKind, m: usize, rows: usize, cols: usize) -> (String, u64, u64) {
     let f = kind.suffix();
+    let split = cols >= MV_SPLIT_MIN_COLS || (cols >= MV_SPLIT_MIN_COLS_TALL && rows >= MV_SPLIT_MIN_ROWS);
     match (kind, m) {
-        (WKind::Q8, 1) if cols >= MV_SPLIT_MIN_COLS => (format!("mvs_{f}"), 1, 256),
+        (WKind::Q8, 1) if split => (format!("mvs_{f}"), 1, 256),
         (WKind::Q4K | WKind::Q6K, 1) => (format!("mv_{f}"), 4, 64),
         (_, 1) => (format!("mv_{f}"), 8, 64),
         (_, 2) => (format!("mv2_{f}"), 8, 64),
@@ -248,6 +274,15 @@ const MML_MAX_TILES: usize = 256;
 /// (`attention_gqa{G}_*`); other models use the per-query-head kernel.
 const GQA_GROUPS: [usize; 4] = [2, 3, 4, 8];
 
+/// Head dimensions with attention kernels.
+const ATTN_HEAD_DIMS: [usize; 5] = [32, 64, 96, 128, 256];
+
+/// Whether a GQA decode kernel is instantiated for `group` query heads per KV head of
+/// width `hd` (256-wide heads only up to 4 per group: threadgroup memory).
+fn gqa_kernel(group: usize, hd: usize) -> bool {
+    GQA_GROUPS.contains(&group) && (hd < 256 || group <= 4)
+}
+
 impl MetalLlama {
     /// Whether a Metal device is available.
     pub fn is_available() -> bool {
@@ -262,25 +297,10 @@ impl MetalLlama {
             Device::system_default().ok_or_else(|| RllmError::BackendError("No Metal device available".to_string()))?;
         let c = model.config.clone();
         let hd = c.head_dim();
-        if c.variant != rllm_models::ModelVariant::default()
-            || model
-                .layers
-                .iter()
-                .any(|l| l.attn_out_norm.is_some() || l.ffn_out_norm.is_some())
-        {
-            return Err(RllmError::BackendError(
-                "the Metal executor does not support this architecture yet (Gemma 3: GELU, sliding-window \
-                 layers, post-norms); use --device cpu"
-                    .to_string(),
-            ));
-        }
-        if !hd.is_multiple_of(32)
-            || hd > 128
-            || !c.hidden_size.is_multiple_of(32)
-            || !c.intermediate_size.is_multiple_of(32)
+        if !ATTN_HEAD_DIMS.contains(&hd) || !c.hidden_size.is_multiple_of(32) || !c.intermediate_size.is_multiple_of(32)
         {
             return Err(RllmError::BackendError(format!(
-                "Metal executor needs head_dim % 32 == 0 (<= 128) and hidden/intermediate sizes divisible by 32; got head_dim {hd}, hidden {}, intermediate {}",
+                "Metal executor needs head_dim in {ATTN_HEAD_DIMS:?} and hidden/intermediate sizes divisible by 32; got head_dim {hd}, hidden {}, intermediate {}",
                 c.hidden_size, c.intermediate_size
             )));
         }
@@ -368,7 +388,7 @@ impl MetalLlama {
             .iter()
             .flat_map(|t| {
                 std::iter::once(format!("kv_write_{t}")).chain(
-                    [32, 64, 96, 128]
+                    ATTN_HEAD_DIMS
                         .iter()
                         .flat_map(move |hd| [format!("attention_hd{hd}_{t}"), format!("attention_tile32_hd{hd}_{t}")]),
                 )
@@ -376,7 +396,7 @@ impl MetalLlama {
             .collect();
         // GQA decode attention for this model's group size, when instantiated.
         let group = c.num_attention_heads / c.num_key_value_heads;
-        let gqa_names: Vec<String> = if GQA_GROUPS.contains(&group) {
+        let gqa_names: Vec<String> = if gqa_kernel(group, hd) {
             ["f32", "f16"]
                 .iter()
                 .map(|t| format!("attention_gqa{group}_hd{hd}_{t}"))
@@ -558,7 +578,10 @@ impl MetalLlama {
                     Some(new_buffer_with(&device, as_bytes(&w)))
                 }
             };
+            let opt_buf = |t: &Option<Tensor>| t.as_ref().map(vec_buf).transpose();
             layers.push(Layer {
+                attn_out_norm: opt_buf(&l.attn_out_norm)?,
+                ffn_out_norm: opt_buf(&l.ffn_out_norm)?,
                 attn_norm: vec_buf(&l.input_layernorm)?,
                 qkv: upload_concat(&[&a.q_proj, &a.k_proj, &a.v_proj])?,
                 qkv_bias,
@@ -573,6 +596,14 @@ impl MetalLlama {
         let final_norm = vec_buf(&model.norm)?;
         let cos = vec_buf(&model.cos_table)?;
         let sin = vec_buf(&model.sin_table)?;
+        let local_rope = match &model.local_rope {
+            Some((lc, ls)) => Some((vec_buf(lc)?, vec_buf(ls)?)),
+            None => None,
+        };
+        let act = match c.variant.ffn_activation {
+            rllm_models::FfnActivation::Silu => 0,
+            rllm_models::FfnActivation::GeluTanh => 1,
+        };
         info!("Metal executor ready on {} ({} layers)", device.name(), layers.len());
 
         let split_part = device.new_buffer(
@@ -590,6 +621,8 @@ impl MetalLlama {
             layers,
             cos,
             sin,
+            local_rope,
+            act,
             kv_type,
             split_part,
             state: Mutex::new(State {
@@ -831,7 +864,7 @@ impl MetalLlama {
             } else if m <= mv_max_rows(w.kind) {
                 // One activation row: the tuned decode kernels; 2..8 rows: kernels that
                 // decode each weight chunk once for all rows.
-                let (name, rows, threads) = mv_kernel(w.kind, m, w.cols);
+                let (name, rows, threads) = mv_kernel(w.kind, m, w.rows, w.cols);
                 let p = self.pipeline(&name);
                 e.groups(p, &args, ((w.rows as u64).div_ceil(rows), 1, 1), threads);
             } else if w.kind != WKind::F32 && MMH_ROWS.contains(&m) && w.rows.div_ceil(64) >= MMH_MIN_GROUPS {
@@ -984,7 +1017,7 @@ impl MetalLlama {
             Arg::U(w.rows as u32),
             Arg::U(w.cols as u32),
             Arg::U(m as u32),
-            Arg::U(0),
+            Arg::U(self.act),
             Arg::U((w.rows / 2) as u32),
         ];
         e.groups(
@@ -1032,6 +1065,45 @@ impl MetalLlama {
             256,
         );
         half
+    }
+
+    /// MLP down projection of `m` rows added to the residual stream `hidden`: directly,
+    /// or through `tmp` and the post-FFN norm when the layer has one.
+    #[allow(clippy::too_many_arguments)]
+    fn down(
+        &self,
+        e: &Enc<'_>,
+        layer: &Layer,
+        x: &Buffer,
+        xh: &Buffer,
+        tmp: &Buffer,
+        hidden: &Buffer,
+        m: usize,
+        half_ready: bool,
+    ) {
+        let down = std::slice::from_ref(&layer.down);
+        match &layer.ffn_out_norm {
+            Some(w) => {
+                self.linear_segments(e, down, x, xh, tmp, m, false, half_ready);
+                self.rms_add(e, tmp, w, hidden, m);
+            }
+            None => self.linear_segments(e, down, x, xh, hidden, m, true, half_ready),
+        }
+    }
+
+    /// `y += rmsnorm(x) * w` over `rows` rows (post-norm and residual add).
+    fn rms_add(&self, e: &Enc<'_>, x: &Buffer, w: &Buffer, y: &Buffer, rows: usize) {
+        let c = &self.config;
+        let args = [
+            Arg::B(x),
+            Arg::B(w),
+            Arg::B(y),
+            Arg::B(x),
+            Arg::U(c.hidden_size as u32),
+            Arg::F(c.rms_norm_eps),
+            Arg::U(2),
+        ];
+        e.groups(self.pipeline("rms_norm"), &args, (rows as u64, 1, 1), 256);
     }
 
     fn rms(&self, e: &Enc<'_>, x: &Buffer, w: &Buffer, y: &Buffer, rows: usize, gather: Option<&Buffer>) {
@@ -1205,7 +1277,7 @@ impl LanguageModel for MetalLlama {
             .map(|&r| batch.positions[r as usize] + 1)
             .max()
             .unwrap_or(0);
-        let attn_heads = if GQA_GROUPS.contains(&(nq / nkv)) && std::env::var_os("RLLM_NO_GQA_ATTN").is_none() {
+        let attn_heads = if gqa_kernel(nq / nkv, hd) && std::env::var_os("RLLM_NO_GQA_ATTN").is_none() {
             nkv
         } else {
             nq
@@ -1238,7 +1310,7 @@ impl LanguageModel for MetalLlama {
         write_buffer(b("tiles"), &tiles);
         write_buffer(b("singles"), &singles);
 
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = c.variant.attention_scale.unwrap_or(1.0 / (hd as f32).sqrt());
         let result = objc::rc::autoreleasepool(|| -> Result<Vec<f32>> {
             let cb = self.queue.new_command_buffer();
             let enc = cb.new_compute_command_encoder();
@@ -1252,12 +1324,21 @@ impl LanguageModel for MetalLlama {
                     Arg::B(b("tokens")),
                     Arg::B(b("hidden")),
                     Arg::U(h as u32),
+                    Arg::F(c.variant.embedding_scale.unwrap_or(1.0)),
                 ],
                 ((h / 8) as u64, n as u64, 1),
             );
 
             for (li, layer) in self.layers.iter().enumerate() {
                 let (kc, vc) = &st.kv[li];
+                // Sliding-window layers attend to their last `window` positions and may
+                // use their own RoPE table.
+                let window = c.layer_window(li);
+                let (cos, sin) = match (&self.local_rope, window) {
+                    (Some((lc, ls)), Some(_)) => (lc, ls),
+                    _ => (&self.cos, &self.sin),
+                };
+                let window = window.unwrap_or(0) as u32;
                 // Attention block: norm -> fused QKV -> RoPE on q and k heads -> KV write ->
                 // attention -> output projection accumulated into the residual stream.
                 let ready = self.rms_for(&e, b("hidden"), &layer.attn_norm, b("normed"), b("xh"), n, &layer.qkv);
@@ -1287,8 +1368,8 @@ impl LanguageModel for MetalLlama {
                     self.pipeline("rope"),
                     &[
                         Arg::B(b("qkv")),
-                        Arg::B(&self.cos),
-                        Arg::B(&self.sin),
+                        Arg::B(cos),
+                        Arg::B(sin),
                         Arg::B(b("positions")),
                         Arg::U((nq + nkv) as u32),
                         Arg::U(hd as u32),
@@ -1328,10 +1409,14 @@ impl LanguageModel for MetalLlama {
                     Arg::U(st.block_size as u32),
                     Arg::F(scale),
                 ];
-                let attn_args = |extra| {
+                // Buffer 12: the tile or row list; 13: q row stride; 14-16: decode split
+                // arguments (unused by the tile kernel); 17: sliding window (0: none).
+                let attn_args = |extra, split| {
                     let mut v = attn_base.to_vec();
                     v.push(Arg::B(extra));
                     v.push(Arg::U(qkv_dim as u32));
+                    v.extend::<[Arg<'_>; 3]>(split);
+                    v.push(Arg::U(window));
                     v
                 };
                 if !tiles.is_empty() {
@@ -1340,18 +1425,20 @@ impl LanguageModel for MetalLlama {
                     e.enc.set_threadgroup_memory_length(0, tg_bytes);
                     e.groups(
                         self.pipeline(&format!("attention_tile32_hd{hd}_{}", self.kv_type)),
-                        &attn_args(b("tiles")),
-                        (nq as u64, tiles.len() as u64, 1),
+                        &attn_args(b("tiles"), [Arg::U(0); 3]),
+                        (nq as u64, tiles.len() as u64, attn_tile_parts(hd) as u64),
                         128,
                     );
                 }
                 if !singles.is_empty() {
-                    let mut args = attn_args(b("singles"));
-                    args.extend([
-                        Arg::B(b("attn_part")),
-                        Arg::U(decode_chunk as u32),
-                        Arg::U(nsplit as u32),
-                    ]);
+                    let args = attn_args(
+                        b("singles"),
+                        [
+                            Arg::B(b("attn_part")),
+                            Arg::U(decode_chunk as u32),
+                            Arg::U(nsplit as u32),
+                        ],
+                    );
                     let name = if attn_heads == nkv && nkv != nq {
                         format!("attention_gqa{}_hd{hd}_{}", nq / nkv, self.kv_type)
                     } else {
@@ -1379,7 +1466,13 @@ impl LanguageModel for MetalLlama {
                         );
                     }
                 }
-                self.linear(&e, &layer.o, b("attn"), b("xh"), b("hidden"), n, true);
+                match &layer.attn_out_norm {
+                    Some(w) => {
+                        self.linear(&e, &layer.o, b("attn"), b("xh"), b("normed"), n, false);
+                        self.rms_add(&e, b("normed"), w, b("hidden"), n);
+                    }
+                    None => self.linear(&e, &layer.o, b("attn"), b("xh"), b("hidden"), n, true),
+                }
 
                 // MLP block: norm -> fused gate/up -> SwiGLU -> down projection accumulated
                 // into the residual stream.
@@ -1398,7 +1491,7 @@ impl LanguageModel for MetalLlama {
                     // Gate/up GEMM with SwiGLU in its epilogue, writing the down
                     // projection's half-precision input to `act`.
                     self.gate_up_glu(&e, &layer.gate_up[0], b("normed"), b("xh"), b("act"), n, ready);
-                    self.linear_segments(&e, down, b("act"), b("act"), b("hidden"), n, true, true);
+                    self.down(&e, layer, b("act"), b("act"), b("normed"), b("hidden"), n, true);
                 } else {
                     self.linear_segments(&e, &layer.gate_up, b("normed"), b("xh"), b("gu"), n, false, ready);
                     let name = match (layer.gu_interleaved, down_half) {
@@ -1413,10 +1506,11 @@ impl LanguageModel for MetalLlama {
                             Arg::B(b("gu")),
                             Arg::B(if down_half { b("xh") } else { b("act") }),
                             Arg::U(inter as u32),
+                            Arg::U(self.act),
                         ],
                         ((n * inter) as u64, 1, 1),
                     );
-                    self.linear_segments(&e, down, b("act"), b("xh"), b("hidden"), n, true, down_half);
+                    self.down(&e, layer, b("act"), b("xh"), b("normed"), b("hidden"), n, down_half);
                 }
             }
 

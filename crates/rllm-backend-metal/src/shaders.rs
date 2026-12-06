@@ -1275,9 +1275,16 @@ inline void mml_stage(device const uchar* w, device const half* xr, bool tok_ok,
 
 // With GLU, the weight is a gate/up pair interleaved in 32-row chunks (rows 64c..64c+31
 // gate chunk c, the next 32 up chunk c), so each tile holds matching gate and up
-// columns; the epilogue writes silu(gate) * up as half precision to `y` (row stride
+// columns; the epilogue writes act(gate) * up as half precision to `y` (row stride
 // `ldy` halves, column r0/2..) -- the down projection's input -- instead of both F32
-// halves. `n` is then a multiple of 64.
+// halves. `n` is then a multiple of 64, and `acc_in` selects the activation (`glu_gate`).
+// Gate activation of a gated MLP: 0 SiLU, 1 GELU (tanh approximation, as llama.cpp's
+// `ggml_gelu`; precise tanh, since the fast one is inaccurate for large arguments).
+inline float glu_gate(float g, uint act) {
+    if (act == 1) return 0.5f * g * (1.0f + precise::tanh(0.7978845608f * g * (1.0f + 0.044715f * g * g)));
+    return g / (1.0f + exp(-g));
+}
+
 template <typename T, uint NB, bool GLU>
 inline void mml_impl(device const uchar* w, device const half* x, device float* y,
                      uint n, uint k, uint m, uint acc_in, uint ldy, uint2 tg, uint split, uint splits,
@@ -1309,7 +1316,7 @@ inline void mml_impl(device const uchar* w, device const half* x, device float* 
             const uint t = e / 32, j = e % 32;
             if (r1 + t < m) {
                 const float g = stage[t * 64 + j], u = stage[t * 64 + 32 + j];
-                out[(ulong)(r1 + t) * ldy + j] = half(g / (1.0f + exp(-g)) * u);
+                out[(ulong)(r1 + t) * ldy + j] = half(glu_gate(g, acc_in) * u);
             }
         }
     } else if (r0 + 64 <= n && (r1 + 32 <= m || m % 8 == 0)) {
@@ -1479,19 +1486,20 @@ kernel void to_half(device const float4* x [[buffer(0)]], device half4* y [[buff
                     uint i [[thread_position_in_grid]]) { y[i] = half4(x[i]); }
 
 
-// ── embedding lookup: out[r, c] = table[ids[r], c] ──
+// ── embedding lookup: out[r, c] = table[ids[r], c] * scale ──
 template <typename T>
 inline void embed_impl(device const uchar* table, device const uint* ids, device float* out,
-                       uint h, uint2 gid) {
+                       uint h, float scale, uint2 gid) {
     const uint c8 = gid.x, r = gid.y;      // c8 indexes groups of 8 columns
     float v[8];
     load8(table, ids[r], h, c8 / 4, c8 % 4, v, T());
-    for (uint j = 0; j < 8; ++j) out[(ulong)r * h + c8 * 8 + j] = v[j];
+    for (uint j = 0; j < 8; ++j) out[(ulong)r * h + c8 * 8 + j] = v[j] * scale;
 }
 #define EMBED_KERNEL(NAME, TAG) \
 kernel void NAME(device const uchar* table [[buffer(0)]], device const uint* ids [[buffer(1)]], \
                  device float* out [[buffer(2)]], constant uint& h [[buffer(3)]], \
-                 uint2 gid [[thread_position_in_grid]]) { embed_impl<TAG>(table, ids, out, h, gid); }
+                 constant float& scale [[buffer(4)]], \
+                 uint2 gid [[thread_position_in_grid]]) { embed_impl<TAG>(table, ids, out, h, scale, gid); }
 EMBED_KERNEL(embed_f32, WF32)
 EMBED_KERNEL(embed_q8_0, WQ8)
 EMBED_KERNEL(embed_q4_0, WQ4)
@@ -1499,18 +1507,20 @@ EMBED_KERNEL(embed_f16, WF16)
 EMBED_KERNEL(embed_q4_k, WQ4K)
 EMBED_KERNEL(embed_q6_k, WQ6K)
 
-// ── RMSNorm: one threadgroup (256 threads) per output row; optional row gather ──
+// ── RMSNorm: one threadgroup (256 threads) per output row ──
+// `flags` bit 0: gather input rows through `rows`; bit 1: add to `y` instead of writing
+// it (post-norms: residual += norm(x)).
 // `rms_norm_h` / `swiglu_h` write half precision straight into the input buffer of the
 // next linear layer when it runs the half-precision GEMM, saving a `to_half` pass.
 template <typename OT>
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                      device OT* y [[buffer(2)]], device const uint* rows [[buffer(3)]],
                      constant uint& h [[buffer(4)]], constant float& eps [[buffer(5)]],
-                     constant uint& gather [[buffer(6)]],
+                     constant uint& flags [[buffer(6)]],
                      uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partial[8];
-    const uint src = gather ? rows[r] : r;
+    const uint src = (flags & 1) ? rows[r] : r;
     device const float* xr = x + (ulong)src * h;
     float s = 0.0f;
     for (uint i = tid; i < h; i += 256) s += xr[i] * xr[i];
@@ -1520,7 +1530,11 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
     float total = 0.0f;
     for (uint i = 0; i < 8; ++i) total += partial[i];
     const float inv = rsqrt(total / float(h) + eps);
-    for (uint i = tid; i < h; i += 256) y[(ulong)r * h + i] = OT(xr[i] * inv * w[i]);
+    if (flags & 2) {
+        for (uint i = tid; i < h; i += 256) y[(ulong)r * h + i] += OT(xr[i] * inv * w[i]);
+    } else {
+        for (uint i = tid; i < h; i += 256) y[(ulong)r * h + i] = OT(xr[i] * inv * w[i]);
+    }
 }
 template [[host_name("rms_norm")]] kernel decltype(rms_norm<float>) rms_norm<float>;
 template [[host_name("rms_norm_h")]] kernel decltype(rms_norm<half>) rms_norm<half>;
@@ -1528,7 +1542,7 @@ template [[host_name("rms_norm_h")]] kernel decltype(rms_norm<half>) rms_norm<ha
 // ── Q/K/V biases and per-head Q/K RMSNorm, in place on the fused QKV rows ──
 // One simdgroup per (head, row) over all `nq + 2 * nkv` heads. flags bit 0: add `bias`
 // (fused [q | k | v], indexed head * hd + i); bit 1: RMS-normalise the q and k heads with
-// `nw` ([q weights | k weights], hd each). hd is a multiple of 32, at most 128.
+// `nw` ([q weights | k weights], hd each). hd is a multiple of 32, at most 256.
 kernel void qkv_prep(device float* x [[buffer(0)]], device const float* bias [[buffer(1)]],
                      device const float* nw [[buffer(2)]], constant uint& nq [[buffer(3)]],
                      constant uint& nkv [[buffer(4)]], constant uint& hd [[buffer(5)]],
@@ -1538,7 +1552,7 @@ kernel void qkv_prep(device float* x [[buffer(0)]], device const float* bias [[b
     const uint head = tg.x, r = tg.y;
     device float* v = x + (ulong)r * stride + head * hd;
     const uint n = hd / 32;
-    float vals[4];
+    float vals[8];
     float ss = 0.0f;
     for (uint j = 0; j < n; ++j) {
         const uint i = lane + 32 * j;
@@ -1603,7 +1617,7 @@ KV_WRITE_KERNEL(kv_write_f16, half)
     device const uint* pos [[buffer(6)]], constant uint& nq [[buffer(7)]], \
     constant uint& nkv [[buffer(8)]], constant uint& hd [[buffer(9)]], \
     constant uint& bs [[buffer(10)]], constant float& scale [[buffer(11)]], \
-    constant uint& q_stride [[buffer(13)]]
+    constant uint& q_stride [[buffer(13)]], constant uint& window [[buffer(17)]]
 
 // Loads N consecutive cache values as floats (one vector load for N = 2 or 4).
 template <typename T, uint N> struct vload {
@@ -1634,7 +1648,7 @@ template <uint HD, typename KVT>
 inline void attn_row_impl(device const float* q, device const KVT* kc, device const KVT* vc,
                           device float* out, device const uint* tables, device const uint* table_off,
                           device const uint* pos, uint nq, uint nkv, uint bs, float scale, uint q_stride,
-                          device const uint* row_list, device float* part, uint chunk, uint nsplit,
+                          device const uint* row_list, device float* part, uint chunk, uint nsplit, uint window,
                           threadgroup float* qs, threadgroup float* tm, threadgroup float* ts,
                           threadgroup float* tacc, uint3 tg, uint sg, uint lane) {
     constexpr uint NSG = 4;
@@ -1643,7 +1657,9 @@ inline void attn_row_impl(device const float* q, device const KVT* kc, device co
     const uint head = tg.x, slot = tg.y, split = tg.z, r = row_list[slot];
     const uint kvh = head / (nq / nkv);
     const uint ctx = pos[r] + 1;
-    const uint begin = split * chunk, end = min(ctx, begin + chunk);
+    // With a sliding window only the last `window` positions are visible.
+    const uint lo = (window && ctx > window) ? ctx - window : 0;
+    const uint begin = lo + split * chunk, end = min(ctx, begin + chunk);
     device float* pout = part + ((ulong)(slot * nq + head) * nsplit + split) * (HD + 2);
     if (begin >= ctx) {
         // This row's context is shorter than the longest in the batch: empty partial.
@@ -1726,15 +1742,17 @@ kernel void attention_hd##HDV##SFX(ATTN_ARGS(KVT), device const uint* row_list [
     threadgroup float ts[4]; \
     threadgroup float tacc[4 * HDV]; \
     attn_row_impl<HDV, KVT>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, row_list, part, \
-                            chunk, nsplit, qs, tm, ts, tacc, tg, sg, lane); }
+                            chunk, nsplit, window, qs, tm, ts, tacc, tg, sg, lane); }
 ATTN_ROW_KERNEL(32, _f32, float)
 ATTN_ROW_KERNEL(64, _f32, float)
 ATTN_ROW_KERNEL(96, _f32, float)
 ATTN_ROW_KERNEL(128, _f32, float)
+ATTN_ROW_KERNEL(256, _f32, float)
 ATTN_ROW_KERNEL(32, _f16, half)
 ATTN_ROW_KERNEL(64, _f16, half)
 ATTN_ROW_KERNEL(96, _f16, half)
 ATTN_ROW_KERNEL(128, _f16, half)
+ATTN_ROW_KERNEL(256, _f16, half)
 
 // ── GQA decode attention: one threadgroup per (KV head, row, context chunk) ──
 // Same algorithm as `attn_row_impl`, but the threadgroup serves all G query heads that
@@ -1746,7 +1764,7 @@ template <uint HD, typename KVT, uint G>
 inline void attn_gqa_impl(device const float* q, device const KVT* kc, device const KVT* vc,
                           device float* out, device const uint* tables, device const uint* table_off,
                           device const uint* pos, uint nq, uint nkv, uint bs, float scale, uint q_stride,
-                          device const uint* row_list, device float* part, uint chunk, uint nsplit,
+                          device const uint* row_list, device float* part, uint chunk, uint nsplit, uint window,
                           threadgroup float* qs, threadgroup float* tm, threadgroup float* ts,
                           threadgroup float* tacc, uint3 tg, uint sg, uint lane) {
     constexpr uint NSG = 4;
@@ -1756,7 +1774,8 @@ inline void attn_gqa_impl(device const float* q, device const KVT* kc, device co
     const uint kvh = tg.x, slot = tg.y, split = tg.z, r = row_list[slot];
     const uint head0 = kvh * G;
     const uint ctx = pos[r] + 1;
-    const uint begin = split * chunk, end = min(ctx, begin + chunk);
+    const uint lo = (window && ctx > window) ? ctx - window : 0;
+    const uint begin = lo + split * chunk, end = min(ctx, begin + chunk);
     if (begin >= ctx) {
         if (sg == 0) {
             for (uint g = 0; g < G; ++g) {
@@ -1857,7 +1876,7 @@ kernel void attention_gqa##GV##_hd##HDV##SFX(ATTN_ARGS(KVT), device const uint* 
     threadgroup float ts[4 * GV]; \
     threadgroup float tacc[4 * GV * HDV]; \
     attn_gqa_impl<HDV, KVT, GV>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, row_list, part, \
-                                chunk, nsplit, qs, tm, ts, tacc, tg, sg, lane); }
+                                chunk, nsplit, window, qs, tm, ts, tacc, tg, sg, lane); }
 #define ATTN_GQA_ALL(GV) \
 ATTN_GQA_KERNEL(32, _f32, float, GV) ATTN_GQA_KERNEL(64, _f32, float, GV) \
 ATTN_GQA_KERNEL(96, _f32, float, GV) ATTN_GQA_KERNEL(128, _f32, float, GV) \
@@ -1867,6 +1886,11 @@ ATTN_GQA_ALL(2)
 ATTN_GQA_ALL(3)
 ATTN_GQA_ALL(4)
 ATTN_GQA_ALL(8)
+// 256-wide heads (Gemma 3) up to 4 query heads per KV head (8 would need 32 KB of
+// threadgroup accumulators; those models use the per-query-head kernel).
+ATTN_GQA_KERNEL(256, _f32, float, 2) ATTN_GQA_KERNEL(256, _f16, half, 2)
+ATTN_GQA_KERNEL(256, _f32, float, 3) ATTN_GQA_KERNEL(256, _f16, half, 3)
+ATTN_GQA_KERNEL(256, _f32, float, 4) ATTN_GQA_KERNEL(256, _f16, half, 4)
 
 // ── combine split-context partials: one threadgroup (hd threads) per (head, row) ──
 kernel void attn_reduce(device const float* part [[buffer(0)]], device float* out [[buffer(1)]],
@@ -1898,19 +1922,30 @@ kernel void attn_reduce(device const float* part [[buffer(0)]], device float* ou
 // reductions); P (half) x V (half) accumulates into float output fragments, rescaled only
 // when a row's maximum grows by more than 8 in log space (lazy rescaling: probabilities
 // stay below e^8, safe in half). The output is normalised and written one 8x8 fragment
-// at a time through a small per-simdgroup buffer. The head dimension is a template parameter so fragment arrays stay in
-// registers. `KV` is dynamic threadgroup memory of KB * HD halves.
+// at a time through a small per-simdgroup buffer. The head dimension is a template
+// parameter so fragment arrays stay in registers. `KV` is dynamic threadgroup memory of
+// KB * HD halves. With `window` > 0 (sliding-window layers) each row sees only its last
+// `window` positions.
 constant constexpr uint ATTN_KB = 32;
+// Output columns per threadgroup: whole heads up to 128 wide; 256-wide heads are split
+// into two halves (grid z), each recomputing the scores, which keeps the output
+// fragments in registers (32 per simdgroup for a whole 256-wide head ran at half the
+// FLOP rate of 128-wide heads) and doubles the threadgroups of these few-head models.
+#define ATTN_DV(HD) ((HD) > 128 ? 128 : (HD))
 
-template <uint HD, typename KVT>
+template <uint HD, uint DV, typename KVT>
 inline void attn_tile_impl(device const float* q, device const KVT* kc, device const KVT* vc,
                            device float* out, device const uint* tables, device const uint* table_off,
                            device const uint* pos, uint nq, uint nkv, uint bs, float scale, uint q_stride,
-                           device const uint2* tiles, threadgroup half* KV,
+                           device const uint2* tiles, uint window, threadgroup half* KV,
                            threadgroup float (*Sbuf)[8 * ATTN_KB], threadgroup half (*Pbuf)[8 * ATTN_KB],
                            threadgroup float (*Dbuf)[64],
-                           uint2 tg, uint tid, uint sg, uint lane) {
-    constexpr uint KB = ATTN_KB, ND = HD / 8, KL = KB / 4, NV = KB * HD / 4 / 128;
+                           uint3 tg, uint tid, uint sg, uint lane) {
+    // ND: 8-wide K/Q fragments per head; NO: output fragments of this threadgroup's DV
+    // output columns (dv0 ..); NK / NV: half4 loads per thread when staging K / V.
+    constexpr uint KB = ATTN_KB, ND = HD / 8, NO = DV / 8, KL = KB / 4;
+    constexpr uint NK = KB * HD / 4 / 128, NV = KB * DV / 4 / 128;
+    const uint dv0 = tg.z * DV;
 
     const uint head = tg.x;
     const uint r0 = tiles[tg.y].x, cnt = tiles[tg.y].y;
@@ -1926,34 +1961,51 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     const uint my_keys = sub ? pos[r0 + 8 * sg + sub - 1] + 1 : 0;
     const uint row = lane / 4, part = lane % 4;
     const uint my_pos = sub ? pos[r0 + 8 * sg + min(row, sub - 1)] : 0;
+    // Sliding window: row p sees keys p - window + 1 ..= p. The tile starts at its first
+    // row's lowest visible key; a simdgroup skips key blocks below its first row's.
+    const uint lo = (window && pos[r0] + 1 > window) ? pos[r0] + 1 - window : 0;
+    const uint my_first = sub ? pos[r0 + 8 * sg] : 0;
     // Padding rows (row >= sub) read whatever is in the q buffer's slack, possibly NaN:
     // they get zero probabilities, so their output rows stay exactly zero and the 8x8
     // diagonal products (rescale, normalise) cannot carry a NaN into a real row.
 
-    simdgroup_float8x8 O[ND];
+    simdgroup_float8x8 O[NO];
     device const float* qbase = q + (ulong)(r0 + 8 * sg) * q_stride + head * HD;
-    for (uint i = 0; i < ND; ++i) O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint i = 0; i < NO; ++i) O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     float m_row = -INFINITY, l_row = 0.0f;
 
-    for (uint t0 = 0; t0 < nkeys; t0 += KB) {
+    for (uint t0 = lo; t0 < nkeys; t0 += KB) {
         // Stage K for keys t0..t0+KB (zeros past the last key); load V into registers.
         half4 vv[NV];
-        for (uint j = 0; j < NV; ++j) {
+        if (DV != HD) {
+            for (uint j = 0; j < NV; ++j) {
+                const uint idx = tid + 128 * j;
+                const uint kr = idx / (DV / 4), c4 = idx % (DV / 4);
+                const uint t = t0 + kr;
+                vv[j] = half4(0.0h);
+                if (t < nkeys) {
+                    const ulong off = (ulong)table[t / bs] * block_stride + head_off + (t % bs) * HD + dv0 + c4 * 4;
+                    vv[j] = half4(*(device const vec<KVT, 4>*)(vc + off));
+                }
+            }
+        }
+        // (With whole heads, K and V of the same position load together.)
+        for (uint j = 0; j < NK; ++j) {
             const uint idx = tid + 128 * j;
             const uint kr = idx / (HD / 4), c4 = idx % (HD / 4);
             const uint t = t0 + kr;
             half4 kv = half4(0.0h);
-            vv[j] = half4(0.0h);
+            if (DV == HD) vv[j] = half4(0.0h);
             if (t < nkeys) {
                 const ulong off = (ulong)table[t / bs] * block_stride + head_off + (t % bs) * HD + c4 * 4;
                 kv = half4(*(device const vec<KVT, 4>*)(kc + off));
-                vv[j] = half4(*(device const vec<KVT, 4>*)(vc + off));
+                if (DV == HD) vv[j] = half4(*(device const vec<KVT, 4>*)(vc + off));
             }
             *(threadgroup half4*)(KV + kr * HD + c4 * 4) = kv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const bool active = t0 < my_keys;
+        const bool active = t0 < my_keys && (window == 0 || t0 + KB + window > my_first + 1);
         bool grow = false;
         if (active) {
             // S^T[keys][rows] = K Q^T, stored transposed as S[rows][keys].
@@ -1984,7 +2036,8 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             float mx = -INFINITY;
             for (uint j = 0; j < KL; ++j) {
                 const uint t = t0 + part * KL + j;
-                v[j] = (row < sub && t <= my_pos) ? Sbuf[sg][row * KB + part * KL + j] * scale : -INFINITY;
+                const bool vis = row < sub && t <= my_pos && (window == 0 || t + window > my_pos);
+                v[j] = vis ? Sbuf[sg][row * KB + part * KL + j] * scale : -INFINITY;
                 mx = max(mx, v[j]);
             }
             mx = max(mx, simd_shuffle_xor(mx, 1));
@@ -2015,7 +2068,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < NV; ++j) {
             const uint idx = tid + 128 * j;
-            *(threadgroup half4*)(KV + (idx / (HD / 4)) * HD + (idx % (HD / 4)) * 4) = vv[j];
+            *(threadgroup half4*)(KV + (idx / (DV / 4)) * DV + (idx % (DV / 4)) * 4) = vv[j];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2023,7 +2076,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             if (grow) {
                 simdgroup_float8x8 df;
                 simdgroup_load(df, Dbuf[sg], 8);
-                for (uint i = 0; i < ND; ++i) {
+                for (uint i = 0; i < NO; ++i) {
                     simdgroup_float8x8 t;
                     simdgroup_multiply(t, df, O[i]);
                     O[i] = t;
@@ -2032,9 +2085,9 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             for (uint c = 0; c < KB / 8; ++c) {
                 simdgroup_half8x8 pf;
                 simdgroup_load(pf, Pbuf[sg] + c * 8, KB);
-                for (uint i = 0; i < ND; ++i) {
+                for (uint i = 0; i < NO; ++i) {
                     simdgroup_half8x8 vf;
-                    simdgroup_load(vf, KV + (c * 8) * HD + i * 8, HD);
+                    simdgroup_load(vf, KV + (c * 8) * DV + i * 8, DV);
                     simdgroup_multiply_accumulate(O[i], pf, vf, O[i]);
                 }
             }
@@ -2046,9 +2099,9 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     // Normalise and store one 8x8 fragment at a time through Dbuf. (Storing fragments
     // straight to `out` after a diag(1/l) product gave wrong rows on CI's GPU.)
     if (part == 0) Sbuf[sg][row] = l_row;
-    device float* obase = out + ((ulong)(r0 + 8 * sg) * nq + head) * HD;
+    device float* obase = out + ((ulong)(r0 + 8 * sg) * nq + head) * HD + dv0;
     const ulong ostride = (ulong)nq * HD;
-    for (uint i = 0; i < ND; ++i) {
+    for (uint i = 0; i < NO; ++i) {
         simdgroup_store(O[i], Dbuf[sg], 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint idx = lane; idx < sub * 8; idx += 32)
@@ -2060,30 +2113,34 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
 #define ATTN_TILE_KERNEL(HDV, SFX, KVT) \
 kernel void attention_tile32_hd##HDV##SFX(ATTN_ARGS(KVT), device const uint2* tiles [[buffer(12)]], \
                                      threadgroup half* KV [[threadgroup(0)]], \
-                                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                                     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float Sbuf[4][8 * ATTN_KB]; \
     threadgroup half Pbuf[4][8 * ATTN_KB]; \
     threadgroup float Dbuf[4][64]; \
-    attn_tile_impl<HDV, KVT>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, tiles, KV, \
+    attn_tile_impl<HDV, ATTN_DV(HDV), KVT>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, tiles, window, KV, \
                         Sbuf, Pbuf, Dbuf, tg, tid, sg, lane); }
 ATTN_TILE_KERNEL(32, _f32, float)
 ATTN_TILE_KERNEL(64, _f32, float)
 ATTN_TILE_KERNEL(96, _f32, float)
 ATTN_TILE_KERNEL(128, _f32, float)
+ATTN_TILE_KERNEL(256, _f32, float)
 ATTN_TILE_KERNEL(32, _f16, half)
 ATTN_TILE_KERNEL(64, _f16, half)
 ATTN_TILE_KERNEL(96, _f16, half)
 ATTN_TILE_KERNEL(128, _f16, half)
+ATTN_TILE_KERNEL(256, _f16, half)
 
-// ── SwiGLU on the fused gate/up buffer: out[r, j] = silu(gu[r, j]) * gu[r, inter + j] ──
+// ── gated MLP activation on the fused gate/up buffer: out[r, j] = act(gu[r, j]) * gu[r, inter + j] ──
+// `act` (see `glu_gate`): 0 SiLU (SwiGLU), 1 GELU with the tanh approximation (GeGLU).
 template <typename OT>
 kernel void swiglu(device const float* gu [[buffer(0)]], device OT* out [[buffer(1)]],
-                   constant uint& inter [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                   constant uint& inter [[buffer(2)]], constant uint& act [[buffer(3)]],
+                   uint i [[thread_position_in_grid]]) {
     const uint r = i / inter, j = i % inter;
     const float a = gu[(ulong)r * 2 * inter + j];
     const float u = gu[(ulong)r * 2 * inter + inter + j];
-    out[i] = OT(a / (1.0f + exp(-a)) * u);
+    out[i] = OT(glu_gate(a, act) * u);
 }
 template [[host_name("swiglu")]] kernel decltype(swiglu<float>) swiglu<float>;
 template [[host_name("swiglu_h")]] kernel decltype(swiglu<half>) swiglu<half>;
@@ -2091,11 +2148,12 @@ template [[host_name("swiglu_h")]] kernel decltype(swiglu<half>) swiglu<half>;
 // As `swiglu` for a gate/up buffer interleaved in 32-column chunks (see `mml_impl`).
 template <typename OT>
 kernel void swiglu_i(device const float* gu [[buffer(0)]], device OT* out [[buffer(1)]],
-                     constant uint& inter [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                     constant uint& inter [[buffer(2)]], constant uint& act [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
     const uint r = i / inter, j = i % inter;
     device const float* g = gu + (ulong)r * 2 * inter + (j / 32) * 64 + j % 32;
     const float a = g[0], u = g[32];
-    out[i] = OT(a / (1.0f + exp(-a)) * u);
+    out[i] = OT(glu_gate(a, act) * u);
 }
 template [[host_name("swiglu_i")]] kernel decltype(swiglu_i<float>) swiglu_i<float>;
 template [[host_name("swiglu_ih")]] kernel decltype(swiglu_i<half>) swiglu_i<half>;

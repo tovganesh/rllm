@@ -8,6 +8,7 @@
 //! accumulates into the output (`y += …`),
 //! `GEMM_SPLIT=s` runs `mmh`/`mml` split over K in `s` parts (times the partial GEMMs
 //! only, without the reduce; the diff column is then meaningless),
+//! `GEMM_SHAPES=13824x1152,1152x6912` (output rows x inner dimension) replaces the shapes,
 //! `GEMM_REPS` = timed dispatches per kernel and shape (default 20; use more for small `GEMM_M`). Prints
 //! time and TFLOPS per shape and the max relative difference against the first kernel.
 #![cfg(target_os = "macos")]
@@ -57,7 +58,16 @@ fn gemm_bench() {
         })
         .collect();
     let m: usize = std::env::var("GEMM_M").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
-    let shapes = [(3072usize, 2048usize), (2048, 2048), (16384, 2048), (2048, 8192)];
+    let shapes: Vec<(usize, usize)> = match std::env::var("GEMM_SHAPES") {
+        Ok(v) => v
+            .split(',')
+            .map(|p| {
+                let (r, c) = p.split_once('x').unwrap();
+                (r.parse().unwrap(), c.parse().unwrap())
+            })
+            .collect(),
+        Err(_) => vec![(3072, 2048), (2048, 2048), (16384, 2048), (2048, 8192)],
+    };
     let q = device.new_command_queue();
     let mut totals = vec![0f64; kernels.len()];
     for (n, k) in shapes {

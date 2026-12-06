@@ -188,3 +188,50 @@ fn other_architectures_match_llama_cpp_metal() {
         check_greedy(&path, &format!("{prefix}_greedy_metal.json"));
     }
 }
+
+/// Gemma 3 (GELU MLP, post-norms, 256-wide heads, 512-key sliding window on five of
+/// every six layers) on Metal: perplexity against the same references as the CPU test
+/// (`gemma3_matches_references` in `crates/rllm-models/tests/real_model.rs`: llama.cpp
+/// at 512 tokens, the NumPy reference at 1024, where the window truncates attention) and
+/// greedy completions against llama.cpp's Metal backend. Skipped when
+/// `models/gemma-3-1b-it-Q8_0.gguf` or a Metal device is absent.
+#[test]
+fn gemma3_matches_references_metal() {
+    let path = root().join("models/gemma-3-1b-it-Q8_0.gguf");
+    if !path.exists() || !MetalLlama::is_available() {
+        eprintln!("skipping Gemma 3: model file or Metal device missing");
+        return;
+    }
+    let fx = fixture("gemma3_perplexity.json");
+    let text = std::fs::read_to_string(root().join(fx["text"].as_str().unwrap())).unwrap();
+    for case in fx["cases"].as_array().unwrap() {
+        let ctx = case["ctx"].as_u64().unwrap() as usize;
+        let b = GgufBundle::load(
+            &path,
+            Arc::new(CpuBackend),
+            &LoadOptions {
+                max_context: Some(ctx),
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+        let gpu = MetalLlama::from_cpu_model(&b.model).unwrap();
+        let tokens = b.tokenizer.encode(&text, true, false);
+        let got = rllm_models::perplexity(
+            &gpu,
+            &tokens,
+            ctx,
+            b.tokenizer.bos_token_id.filter(|_| b.tokenizer.add_bos),
+        )
+        .unwrap()
+        .ppl;
+        let expected = case["ppl"].as_f64().unwrap();
+        let rel = (got - expected) / expected;
+        eprintln!(
+            "[Gemma 3, ctx {ctx}] Metal PPL rllm {got:.4} vs {expected:.4} ({:+.2}%)",
+            rel * 100.0
+        );
+        assert!(rel.abs() < 0.005, "ctx {ctx}: {got:.4} vs {expected:.4}");
+    }
+    check_greedy(&path, "gemma3_greedy_metal.json");
+}
