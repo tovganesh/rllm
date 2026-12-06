@@ -54,7 +54,7 @@ Throughput on the M4 (`bench_vs_llamacpp.py --reps 5`, 4 CPU threads):
 | Qwen3-0.6B-Q8_0 | metal | pp512 | 3,010 | 3,031 | 1.01x |
 | Qwen3-0.6B-Q8_0 | metal | tg128 | 128 | 130 | 1.02x |
 
-The Qwen3 Metal prompt rows are after PR #41. Before it, Qwen3 on Metal ran at 0.97x (pp128) and 0.88x (pp512). Its 128-wide heads made the prefill attention kernel about 2.5 times slower per FLOP than with 64-wide heads, for two reasons. Each simdgroup kept 16 Q fragments and 16 output fragments in registers, which limited how many threads were in flight. Each threadgroup also used 23 KB of threadgroup memory. The kernel now reads Q fragments from device memory as it needs them, stages K and then V through one shared buffer, and writes its output directly instead of through threadgroup memory (15 KB in all at 128 wide). Interleaved A/B on the M4, Metal:
+The Qwen3 Metal prompt rows are after PR #41. Before it, Qwen3 on Metal ran at 0.97x (pp128) and 0.88x (pp512). Its 128-wide heads made the prefill attention kernel about 2.5 times slower per FLOP than with 64-wide heads, for two reasons. Each simdgroup kept 16 Q fragments and 16 output fragments in registers, which limited how many threads were in flight. Each threadgroup also used 23 KB of threadgroup memory. The kernel now reads Q fragments from device memory as it needs them, stages K and then V through one shared buffer, and writes its output one 8×8 fragment at a time instead of through a 16 KB staging area (15 KB in all at 128 wide). Interleaved A/B on the M4, Metal:
 
 | model | test | before t/s | after t/s | change | llama.cpp t/s |
 | --- | --- | ---: | ---: | ---: | ---: |
