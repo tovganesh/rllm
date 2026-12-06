@@ -1323,9 +1323,8 @@ impl LanguageModel for MetalLlama {
                     v
                 };
                 if !tiles.is_empty() {
-                    // Dynamic threadgroup memory: K/V staging (2 x KB x hd halves), reused
-                    // for the 4 x 8 x hd float output at the end.
-                    let tg_bytes = (2 * ATTN_KB * hd * 2).max(4 * 8 * hd * 4) as u64;
+                    // Dynamic threadgroup memory: K, then V, staging (KB x hd halves).
+                    let tg_bytes = (ATTN_KB * hd * 2) as u64;
                     e.enc.set_threadgroup_memory_length(0, tg_bytes);
                     e.groups(
                         self.pipeline(&format!("attention_tile32_hd{hd}_{}", self.kv_type)),

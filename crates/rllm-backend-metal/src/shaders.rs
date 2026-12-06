@@ -1888,15 +1888,18 @@ kernel void attn_reduce(device const float* part [[buffer(0)]], device float* ou
 
 // ── causal attention for a tile of up to 32 consecutive query rows of one sequence ──
 // One threadgroup (4 simdgroups x 8 rows) per (head, tile); prefill. Each step stages
-// KB = 32 keys and values of the paged cache in threadgroup memory as half precision,
-// shared by the four simdgroups. Scores are computed transposed, S^T = K Q^T (K
-// fragments load untransposed; Q^T stays in registers), with two accumulators per
-// 8-key group so several products are in flight. The online softmax runs inside the
-// simdgroup (4 lanes per row, shuffle reductions); P (half) x V (half) accumulates into
-// float output fragments, rescaled only when a row's maximum grows by more than 8 in
-// log space (lazy rescaling: probabilities stay below e^8, safe in half). The head
-// dimension is a template parameter so fragment arrays stay in registers.
-// `KV` is dynamic threadgroup memory: max(2 * KB * HD halves, 4 * 8 * HD floats).
+// KB = 32 keys of the paged cache in threadgroup memory as half precision, shared by the
+// four simdgroups, then the same KB values into the same buffer (their device reads are
+// issued before the scores are computed, so they overlap). Scores are computed
+// transposed, S^T = K Q^T (K fragments load untransposed; Q^T fragments are read from
+// device memory as needed rather than held in registers: register pressure, not loads,
+// limits 128-wide heads), with two accumulators per 8-key group so several products are
+// in flight. The online softmax runs inside the simdgroup (4 lanes per row, shuffle
+// reductions); P (half) x V (half) accumulates into float output fragments, rescaled only
+// when a row's maximum grows by more than 8 in log space (lazy rescaling: probabilities
+// stay below e^8, safe in half). The output is normalised in registers and stored
+// directly. The head dimension is a template parameter so fragment arrays stay in
+// registers. `KV` is dynamic threadgroup memory of KB * HD halves.
 constant constexpr uint ATTN_KB = 32;
 
 template <uint HD, typename KVT>
@@ -1907,9 +1910,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
                            threadgroup float (*Sbuf)[8 * ATTN_KB], threadgroup half (*Pbuf)[8 * ATTN_KB],
                            threadgroup float (*Dbuf)[64],
                            uint2 tg, uint tid, uint sg, uint lane) {
-    constexpr uint KB = ATTN_KB, ND = HD / 8, KL = KB / 4;
-    threadgroup half* Ks = KV;
-    threadgroup half* Vs = KV + KB * HD;
+    constexpr uint KB = ATTN_KB, ND = HD / 8, KL = KB / 4, NV = KB * HD / 4 / 128;
 
     const uint head = tg.x;
     const uint r0 = tiles[tg.y].x, cnt = tiles[tg.y].y;
@@ -1926,42 +1927,44 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     const uint row = lane / 4, part = lane % 4;
     const uint my_pos = sub ? pos[r0 + 8 * sg + min(row, sub - 1)] : 0;
 
-    simdgroup_float8x8 QT[ND];
     simdgroup_float8x8 O[ND];
     device const float* qbase = q + (ulong)(r0 + 8 * sg) * q_stride + head * HD;
-    for (uint i = 0; i < ND; ++i) {
-        simdgroup_load(QT[i], qbase + i * 8, q_stride, ulong2(0, 0), true);
-        O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
+    for (uint i = 0; i < ND; ++i) O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     float m_row = -INFINITY, l_row = 0.0f;
 
     for (uint t0 = 0; t0 < nkeys; t0 += KB) {
-        // Stage K and V for keys t0..t0+KB (zeros past the last key).
-        for (uint idx = tid; idx < KB * HD / 4; idx += 128) {
+        // Stage K for keys t0..t0+KB (zeros past the last key); load V into registers.
+        half4 vv[NV];
+        for (uint j = 0; j < NV; ++j) {
+            const uint idx = tid + 128 * j;
             const uint kr = idx / (HD / 4), c4 = idx % (HD / 4);
             const uint t = t0 + kr;
-            half4 kv = half4(0.0h), vv = half4(0.0h);
+            half4 kv = half4(0.0h);
+            vv[j] = half4(0.0h);
             if (t < nkeys) {
                 const ulong off = (ulong)table[t / bs] * block_stride + head_off + (t % bs) * HD + c4 * 4;
                 kv = half4(*(device const vec<KVT, 4>*)(kc + off));
-                vv = half4(*(device const vec<KVT, 4>*)(vc + off));
+                vv[j] = half4(*(device const vec<KVT, 4>*)(vc + off));
             }
-            *(threadgroup half4*)(Ks + kr * HD + c4 * 4) = kv;
-            *(threadgroup half4*)(Vs + kr * HD + c4 * 4) = vv;
+            *(threadgroup half4*)(KV + kr * HD + c4 * 4) = kv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (t0 < my_keys) {
+        const bool active = t0 < my_keys;
+        bool grow = false;
+        if (active) {
             // S^T[keys][rows] = K Q^T, stored transposed as S[rows][keys].
             simdgroup_float8x8 st[KB / 8][2];
             for (uint c = 0; c < KB / 8; ++c)
                 for (uint h2 = 0; h2 < 2; ++h2) st[c][h2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (uint i = 0; i < ND; i += 2) {
                 for (uint h2 = 0; h2 < 2 && i + h2 < ND; ++h2) {
+                    simdgroup_float8x8 qf;
+                    simdgroup_load(qf, qbase + (i + h2) * 8, q_stride, ulong2(0, 0), true);
                     for (uint c = 0; c < KB / 8; ++c) {
                         simdgroup_half8x8 kf;
-                        simdgroup_load(kf, Ks + (c * 8) * HD + (i + h2) * 8, HD);
-                        simdgroup_multiply_accumulate(st[c][h2], kf, QT[i + h2], st[c][h2]);
+                        simdgroup_load(kf, KV + (c * 8) * HD + (i + h2) * 8, HD);
+                        simdgroup_multiply_accumulate(st[c][h2], kf, qf, st[c][h2]);
                     }
                 }
             }
@@ -1984,7 +1987,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             mx = max(mx, simd_shuffle_xor(mx, 1));
             mx = max(mx, simd_shuffle_xor(mx, 2));
             const bool first = (m_row == -INFINITY);
-            const bool grow = simd_any(!first && mx > m_row + 8.0f);
+            grow = simd_any(!first && mx > m_row + 8.0f);
             const float m_new = (first || grow) ? max(m_row, mx) : m_row;
             const float corr = first ? 0.0f : exp(m_row - m_new);
             float sum = 0.0f;
@@ -2003,8 +2006,17 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
                     Dbuf[sg][row * 8 + col] = (col == row) ? corr : 0.0f;
                 }
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
+        // Replace K with V in the staging buffer.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < NV; ++j) {
+            const uint idx = tid + 128 * j;
+            *(threadgroup half4*)(KV + (idx / (HD / 4)) * HD + (idx % (HD / 4)) * 4) = vv[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
             if (grow) {
                 simdgroup_float8x8 df;
                 simdgroup_load(df, Dbuf[sg], 8);
@@ -2015,7 +2027,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
                 simdgroup_load(pf, Pbuf[sg] + c * 8, KB);
                 for (uint i = 0; i < ND; ++i) {
                     simdgroup_half8x8 vf;
-                    simdgroup_load(vf, Vs + (c * 8) * HD + i * 8, HD);
+                    simdgroup_load(vf, KV + (c * 8) * HD + i * 8, HD);
                     simdgroup_multiply_accumulate(O[i], pf, vf, O[i]);
                 }
             }
@@ -2023,14 +2035,30 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Normalise and write through threadgroup memory (the K/V staging area is free now).
-    threadgroup float* Ot = (threadgroup float*)KV + sg * 8 * HD;
-    for (uint i = 0; i < ND; ++i) simdgroup_store(O[i], Ot + i * 8, HD);
-    if (part == 0) Sbuf[sg][row] = l_row;
+    if (sub == 0) return;
+    // Normalise (O = diag(1/l) O) and store: whole fragments straight to `out` for a full
+    // 8-row group, otherwise through Dbuf one fragment at a time.
+    for (uint j = 0; j < 2; ++j) {
+        const uint col = part * 2 + j;
+        Dbuf[sg][row * 8 + col] = (col == row) ? 1.0f / l_row : 0.0f;
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint idx = lane; idx < sub * HD; idx += 32) {
-        const uint rr = idx / HD, d = idx % HD;
-        out[((ulong)(r0 + 8 * sg + rr) * nq + head) * HD + d] = Ot[rr * HD + d] / Sbuf[sg][rr];
+    simdgroup_float8x8 inv;
+    simdgroup_load(inv, Dbuf[sg], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device float* obase = out + ((ulong)(r0 + 8 * sg) * nq + head) * HD;
+    const ulong ostride = (ulong)nq * HD;
+    for (uint i = 0; i < ND; ++i) {
+        simdgroup_multiply(O[i], inv, O[i]);
+        if (sub == 8) {
+            simdgroup_store(O[i], obase + i * 8, ostride);
+        } else {
+            simdgroup_store(O[i], Dbuf[sg], 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = lane; idx < sub * 8; idx += 32)
+                obase[(idx / 8) * ostride + i * 8 + idx % 8] = Dbuf[sg][idx];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 
