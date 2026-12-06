@@ -1,0 +1,16 @@
+{
+ "model": "gemma-3-1b-it-Q8_0.gguf",
+ "text": "LICENSE",
+ "cases": [
+  {
+   "ctx": 512,
+   "ppl": 14.8814,
+   "generator": "llama-perplexity -c 512 -b 512 -ngl 0 (the 512-token sliding window never truncates)"
+  },
+  {
+   "ctx": 1024,
+   "ppl": 13.681,
+   "generator": "scripts/gemma3_reference.py (float32 NumPy reference; llama.cpp b-brew gives 14.0150 here, 4.6% above the reference on chunk 2)"
+  }
+ ]
+}

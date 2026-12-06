@@ -33,6 +33,48 @@ pub struct LlamaConfig {
     /// whose 128-wide heads make the query projection wider than the hidden state).
     #[serde(default)]
     pub attention_head_dim: Option<usize>,
+    /// Architecture options beyond the Llama defaults (Gemma 3: GELU, scaled
+    /// embeddings, sliding-window layers, ...).
+    #[serde(default)]
+    pub variant: ModelVariant,
+}
+
+/// Feed-forward gate activation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FfnActivation {
+    /// `silu(gate) * up` (Llama, Qwen).
+    #[default]
+    Silu,
+    /// `gelu_tanh(gate) * up` (Gemma).
+    GeluTanh,
+}
+
+/// Decoder options that differ from Llama. The default is plain Llama.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    /// Gate activation of the feed-forward block.
+    pub ffn_activation: FfnActivation,
+    /// Token embeddings are multiplied by this (Gemma: `sqrt(hidden_size)`).
+    pub embedding_scale: Option<f32>,
+    /// Attention logit scale; `None` means `1 / sqrt(head_dim)`.
+    pub attention_scale: Option<f32>,
+    /// Sliding-window size of local-attention layers (Gemma 3: 512 keys, the query's
+    /// own position included).
+    pub sliding_window: Option<usize>,
+    /// With a sliding window, every `n`-th layer (`layer % n == n - 1`) is global and
+    /// the others are local; 0 makes every layer local.
+    pub sliding_window_pattern: usize,
+    /// RoPE base of the local (sliding-window) layers, if different from `rope_theta`.
+    pub rope_theta_local: Option<f32>,
+}
+
+impl LlamaConfig {
+    /// Sliding window of layer `il`, or `None` for a global-attention layer.
+    pub fn layer_window(&self, il: usize) -> Option<usize> {
+        let v = &self.variant;
+        let n = v.sliding_window_pattern;
+        v.sliding_window.filter(|_| n == 0 || il % n < n - 1)
+    }
 }
 
 impl Default for LlamaConfig {
@@ -49,6 +91,7 @@ impl Default for LlamaConfig {
             rope_theta: 500000.0,
             max_position_embeddings: 8192,
             attention_head_dim: None,
+            variant: ModelVariant::default(),
         }
     }
 }
@@ -67,6 +110,7 @@ impl LlamaConfig {
             rope_theta: 10000.0,
             max_position_embeddings: 2048,
             attention_head_dim: None,
+            variant: ModelVariant::default(),
         }
     }
 
@@ -100,6 +144,7 @@ impl LlamaConfig {
             rope_theta: 500000.0,
             max_position_embeddings: 4096,
             attention_head_dim: None,
+            variant: ModelVariant::default(),
         }
     }
 
@@ -117,6 +162,7 @@ impl LlamaConfig {
             rope_theta: 500000.0,
             max_position_embeddings: 8192,
             attention_head_dim: None,
+            variant: ModelVariant::default(),
         }
     }
 

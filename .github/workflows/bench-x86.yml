@@ -48,7 +48,7 @@ jobs:
         id: models
         with:
           path: models
-          key: models-v3
+          key: models-v4
           restore-keys: models-
       - name: Download models
         if: steps.models.outputs.cache-hit != 'true'
@@ -63,6 +63,7 @@ jobs:
           get Qwen2.5-0.5B-Instruct-Q8_0.gguf Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf
           get Qwen3-0.6B-Q8_0.gguf Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
           get stories15M-q8_0.gguf ggml-org/models/resolve/main/tinyllamas/stories15M-q8_0.gguf
+          get gemma-3-1b-it-Q8_0.gguf ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q8_0.gguf
       - name: Requantize
         run: |
           q=llama.cpp/build/bin/llama-quantize
@@ -87,7 +88,7 @@ jobs:
             python3 scripts/bench_vs_llamacpp.py --device cpu --reps 3 --threads "$(nproc)" \
               models/SmolLM2-135M-Instruct-Q8_0.gguf models/SmolLM2-135M-Instruct-Q4_K_M.requant.gguf models/SmolLM2-135M-Instruct-Q4_0.requant.gguf \
               models/Llama-3.2-1B-Instruct-Q8_0.gguf models/Llama-3.2-1B-Instruct-Q4_K_M.requant.gguf models/Llama-3.2-1B-Instruct-Q4_0.requant.gguf \
-              models/Qwen2.5-0.5B-Instruct-Q8_0.gguf models/Qwen3-0.6B-Q8_0.gguf
+              models/Qwen2.5-0.5B-Instruct-Q8_0.gguf models/Qwen3-0.6B-Q8_0.gguf models/gemma-3-1b-it-Q8_0.gguf
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # Same-VM A/B against the base branch: runner CPUs differ between runs, so changes
       # are only comparable within one job.

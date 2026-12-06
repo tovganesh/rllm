@@ -1,0 +1,30 @@
+{
+ "model": "gemma-3-1b-it-Q8_0.gguf",
+ "generator": "llama-completion greedy (--temp 0 --top-k 1 -ngl 0), -n 32",
+ "cases": [
+  {
+   "prompt": "The capital of France is",
+   "max_tokens": 32,
+   "completion": " Paris.\n\nThe largest city in France is Paris.\n\nThe most popular city in France is Paris.\n\nThe most expensive city in France is Paris.\n\n",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "max_tokens": 32,
+   "completion": "    if n <= 0:\n        return 0\n    elif n == 1:\n        return 1\n    else:\n        return",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "Rust is a systems programming language that",
+   "max_tokens": 32,
+   "completion": " emphasizes safety, speed, and concurrency. It's often used for building high-performance applications, such as game engines, operating systems, and databases.\n\n",
+   "stopped_on_eos": false
+  },
+  {
+   "prompt": "<start_of_turn>user\nWhat is the boiling point of water at sea level?<end_of_turn>\n<start_of_turn>model\n",
+   "max_tokens": 32,
+   "completion": "The boiling point of water at sea level is **100 degrees Celsius (212 degrees Fahrenheit)**.\n\nIt’s a consistent and well-",
+   "stopped_on_eos": false
+  }
+ ]
+}

@@ -39,6 +39,11 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos_token: String,
     eos_token: String,
+    /// Remove a leading BOS / trailing EOS text from rendered prompts because the
+    /// tokenizer adds that token itself (as llama.cpp does; otherwise templates that
+    /// start with `{{ bos_token }}`, e.g. Llama 3 and Gemma, yield two BOS tokens).
+    strip_bos: bool,
+    strip_eos: bool,
 }
 
 impl std::fmt::Debug for ChatTemplate {
@@ -61,6 +66,8 @@ impl ChatTemplate {
             env,
             bos_token: bos_token.to_string(),
             eos_token: eos_token.to_string(),
+            strip_bos: false,
+            strip_eos: false,
         })
     }
 
@@ -71,22 +78,34 @@ impl ChatTemplate {
             .and_then(GgufValue::as_str)
             .unwrap_or(CHATML_TEMPLATE);
         let text = |id: Option<u32>| id.map(|i| tokenizer.decode(&[i], false)).unwrap_or_default();
-        Self::new(source, &text(tokenizer.bos_token_id), &text(tokenizer.eos_token_id))
+        let mut t = Self::new(source, &text(tokenizer.bos_token_id), &text(tokenizer.eos_token_id))?;
+        t.strip_bos = tokenizer.add_bos;
+        t.strip_eos = tokenizer.add_eos;
+        Ok(t)
     }
 
-    /// Renders the conversation into a prompt string.
+    /// Renders the conversation into a prompt string (to be tokenized with
+    /// `add_special = true`, which adds the BOS token).
     pub fn render(&self, messages: &[ChatMessage], add_generation_prompt: bool) -> Result<String> {
         let tmpl = self
             .env
             .get_template("chat")
             .map_err(|e| RllmError::ModelError(e.to_string()))?;
-        tmpl.render(context! {
-            messages => minijinja::value::Serde(messages),
-            add_generation_prompt => add_generation_prompt,
-            bos_token => &self.bos_token,
-            eos_token => &self.eos_token,
-        })
-        .map_err(|e| RllmError::ModelError(format!("Chat template rendering failed: {e}")))
+        let mut out = tmpl
+            .render(context! {
+                messages => minijinja::value::Serde(messages),
+                add_generation_prompt => add_generation_prompt,
+                bos_token => &self.bos_token,
+                eos_token => &self.eos_token,
+            })
+            .map_err(|e| RllmError::ModelError(format!("Chat template rendering failed: {e}")))?;
+        if self.strip_bos && !self.bos_token.is_empty() && out.starts_with(&self.bos_token) {
+            out.drain(..self.bos_token.len());
+        }
+        if self.strip_eos && !self.eos_token.is_empty() && out.ends_with(&self.eos_token) {
+            out.truncate(out.len() - self.eos_token.len());
+        }
+        Ok(out)
     }
 }
 

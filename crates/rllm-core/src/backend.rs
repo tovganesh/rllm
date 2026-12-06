@@ -94,6 +94,29 @@ pub trait Backend: Send + Sync + 'static {
         scale: f32,
     ) -> Result<Tensor>;
 
+    /// [`Backend::paged_attention`] with an optional sliding window: with `Some(w)`, row
+    /// `i` sees only the last `w` of its `context_lens[i]` positions (itself included),
+    /// as in Gemma's local-attention layers. Backends without window support only
+    /// accept `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_window(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &[BlockTable],
+        context_lens: &[usize],
+        scale: f32,
+        window: Option<usize>,
+    ) -> Result<Tensor> {
+        match window {
+            None => self.paged_attention(q, k_cache, v_cache, block_tables, context_lens, scale),
+            Some(_) => Err(crate::error::RllmError::BackendError(
+                "sliding-window attention is not supported by this backend".to_string(),
+            )),
+        }
+    }
+
     /// Quantized GEMV: Multiplies a block-quantized weight matrix (Q4_0 or Q8_0)
     /// directly with a floating-point activation vector with zero full-matrix dequantization overhead.
     fn gemv_quantized(&self, weight: &Tensor, act: &Tensor) -> Result<Tensor>;
