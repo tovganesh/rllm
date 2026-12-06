@@ -1902,7 +1902,7 @@ kernel void attn_reduce(device const float* part [[buffer(0)]], device float* ou
 // registers. `KV` is dynamic threadgroup memory of KB * HD halves.
 constant constexpr uint ATTN_KB = 32;
 
-template <uint HD, typename KVT>
+template <uint HD, typename KVT, bool QJIT, bool SPLIT, bool DIRECT>
 inline void attn_tile_impl(device const float* q, device const KVT* kc, device const KVT* vc,
                            device float* out, device const uint* tables, device const uint* table_off,
                            device const uint* pos, uint nq, uint nkv, uint bs, float scale, uint q_stride,
@@ -1931,8 +1931,11 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     // diagonal products (rescale, normalise) cannot carry a NaN into a real row.
 
     simdgroup_float8x8 O[ND];
+    simdgroup_float8x8 QT[QJIT ? 1 : ND];
     device const float* qbase = q + (ulong)(r0 + 8 * sg) * q_stride + head * HD;
     for (uint i = 0; i < ND; ++i) O[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (!QJIT) for (uint i = 0; i < ND; ++i) simdgroup_load(QT[QJIT ? 0 : i], qbase + i * 8, q_stride, ulong2(0, 0), true);
+    threadgroup half* Vs = SPLIT ? KV : KV + KB * HD;
     float m_row = -INFINITY, l_row = 0.0f;
 
     for (uint t0 = 0; t0 < nkeys; t0 += KB) {
@@ -1950,6 +1953,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
                 vv[j] = half4(*(device const vec<KVT, 4>*)(vc + off));
             }
             *(threadgroup half4*)(KV + kr * HD + c4 * 4) = kv;
+            if (!SPLIT) *(threadgroup half4*)(Vs + kr * HD + c4 * 4) = vv[j];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1963,7 +1967,8 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
             for (uint i = 0; i < ND; i += 2) {
                 for (uint h2 = 0; h2 < 2 && i + h2 < ND; ++h2) {
                     simdgroup_float8x8 qf;
-                    simdgroup_load(qf, qbase + (i + h2) * 8, q_stride, ulong2(0, 0), true);
+                    if (QJIT) simdgroup_load(qf, qbase + (i + h2) * 8, q_stride, ulong2(0, 0), true);
+                    else qf = QT[QJIT ? 0 : i + h2];
                     for (uint c = 0; c < KB / 8; ++c) {
                         simdgroup_half8x8 kf;
                         simdgroup_load(kf, KV + (c * 8) * HD + (i + h2) * 8, HD);
@@ -2012,12 +2017,14 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
         }
 
         // Replace K with V in the staging buffer.
+        if (SPLIT) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < NV; ++j) {
             const uint idx = tid + 128 * j;
             *(threadgroup half4*)(KV + (idx / (HD / 4)) * HD + (idx % (HD / 4)) * 4) = vv[j];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         if (active) {
             if (grow) {
@@ -2034,7 +2041,7 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
                 simdgroup_load(pf, Pbuf[sg] + c * 8, KB);
                 for (uint i = 0; i < ND; ++i) {
                     simdgroup_half8x8 vf;
-                    simdgroup_load(vf, KV + (c * 8) * HD + i * 8, HD);
+                    simdgroup_load(vf, Vs + (c * 8) * HD + i * 8, HD);
                     simdgroup_multiply_accumulate(O[i], pf, vf, O[i]);
                 }
             }
@@ -2042,6 +2049,17 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (!DIRECT) {
+    threadgroup float* Ot = (threadgroup float*)KV + sg * 8 * HD;
+    for (uint i = 0; i < ND; ++i) simdgroup_store(O[i], Ot + i * 8, HD);
+    if (part == 0) Sbuf[sg][row] = l_row;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = lane; idx < sub * HD; idx += 32) {
+        const uint rr = idx / HD, d = idx % HD;
+        out[((ulong)(r0 + 8 * sg + rr) * nq + head) * HD + d] = Ot[rr * HD + d] / Sbuf[sg][rr];
+    }
+    return;
+    }
     if (sub == 0) return;
     // Normalise (O = diag(1/l) O) and store: whole fragments straight to `out` for a full
     // 8-row group, otherwise through Dbuf one fragment at a time.
@@ -2070,6 +2088,65 @@ inline void attn_tile_impl(device const float* q, device const KVT* kc, device c
     }
 }
 
+#define ATTN_TILE_V(V, Q, S, D, HDV, SFX, KVT) \
+kernel void attention_tile32_v##V##_hd##HDV##SFX(ATTN_ARGS(KVT), device const uint2* tiles [[buffer(12)]], \
+                                     threadgroup half* KV [[threadgroup(0)]], \
+                                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float Sbuf[4][8 * ATTN_KB]; \
+    threadgroup half Pbuf[4][8 * ATTN_KB]; \
+    threadgroup float Dbuf[4][64]; \
+    attn_tile_impl<HDV, KVT, Q, S, D>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, tiles, KV, \
+                        Sbuf, Pbuf, Dbuf, tg, tid, sg, lane); }
+ATTN_TILE_V(0, false, false, false, 32, _f32, float)
+ATTN_TILE_V(0, false, false, false, 32, _f16, half)
+ATTN_TILE_V(0, false, false, false, 64, _f32, float)
+ATTN_TILE_V(0, false, false, false, 64, _f16, half)
+ATTN_TILE_V(0, false, false, false, 128, _f32, float)
+ATTN_TILE_V(0, false, false, false, 128, _f16, half)
+ATTN_TILE_V(1, true, false, false, 32, _f32, float)
+ATTN_TILE_V(1, true, false, false, 32, _f16, half)
+ATTN_TILE_V(1, true, false, false, 64, _f32, float)
+ATTN_TILE_V(1, true, false, false, 64, _f16, half)
+ATTN_TILE_V(1, true, false, false, 128, _f32, float)
+ATTN_TILE_V(1, true, false, false, 128, _f16, half)
+ATTN_TILE_V(2, false, true, false, 32, _f32, float)
+ATTN_TILE_V(2, false, true, false, 32, _f16, half)
+ATTN_TILE_V(2, false, true, false, 64, _f32, float)
+ATTN_TILE_V(2, false, true, false, 64, _f16, half)
+ATTN_TILE_V(2, false, true, false, 128, _f32, float)
+ATTN_TILE_V(2, false, true, false, 128, _f16, half)
+ATTN_TILE_V(3, true, true, false, 32, _f32, float)
+ATTN_TILE_V(3, true, true, false, 32, _f16, half)
+ATTN_TILE_V(3, true, true, false, 64, _f32, float)
+ATTN_TILE_V(3, true, true, false, 64, _f16, half)
+ATTN_TILE_V(3, true, true, false, 128, _f32, float)
+ATTN_TILE_V(3, true, true, false, 128, _f16, half)
+ATTN_TILE_V(4, false, false, true, 32, _f32, float)
+ATTN_TILE_V(4, false, false, true, 32, _f16, half)
+ATTN_TILE_V(4, false, false, true, 64, _f32, float)
+ATTN_TILE_V(4, false, false, true, 64, _f16, half)
+ATTN_TILE_V(4, false, false, true, 128, _f32, float)
+ATTN_TILE_V(4, false, false, true, 128, _f16, half)
+ATTN_TILE_V(5, true, false, true, 32, _f32, float)
+ATTN_TILE_V(5, true, false, true, 32, _f16, half)
+ATTN_TILE_V(5, true, false, true, 64, _f32, float)
+ATTN_TILE_V(5, true, false, true, 64, _f16, half)
+ATTN_TILE_V(5, true, false, true, 128, _f32, float)
+ATTN_TILE_V(5, true, false, true, 128, _f16, half)
+ATTN_TILE_V(6, false, true, true, 32, _f32, float)
+ATTN_TILE_V(6, false, true, true, 32, _f16, half)
+ATTN_TILE_V(6, false, true, true, 64, _f32, float)
+ATTN_TILE_V(6, false, true, true, 64, _f16, half)
+ATTN_TILE_V(6, false, true, true, 128, _f32, float)
+ATTN_TILE_V(6, false, true, true, 128, _f16, half)
+ATTN_TILE_V(7, true, true, true, 32, _f32, float)
+ATTN_TILE_V(7, true, true, true, 32, _f16, half)
+ATTN_TILE_V(7, true, true, true, 64, _f32, float)
+ATTN_TILE_V(7, true, true, true, 64, _f16, half)
+ATTN_TILE_V(7, true, true, true, 128, _f32, float)
+ATTN_TILE_V(7, true, true, true, 128, _f16, half)
+
 #define ATTN_TILE_KERNEL(HDV, SFX, KVT) \
 kernel void attention_tile32_hd##HDV##SFX(ATTN_ARGS(KVT), device const uint2* tiles [[buffer(12)]], \
                                      threadgroup half* KV [[threadgroup(0)]], \
@@ -2078,7 +2155,7 @@ kernel void attention_tile32_hd##HDV##SFX(ATTN_ARGS(KVT), device const uint2* ti
     threadgroup float Sbuf[4][8 * ATTN_KB]; \
     threadgroup half Pbuf[4][8 * ATTN_KB]; \
     threadgroup float Dbuf[4][64]; \
-    attn_tile_impl<HDV, KVT>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, tiles, KV, \
+    attn_tile_impl<HDV, KVT, true, true, true>(q, kc, vc, out, tables, table_off, pos, nq, nkv, bs, scale, q_stride, tiles, KV, \
                         Sbuf, Pbuf, Dbuf, tg, tid, sg, lane); }
 ATTN_TILE_KERNEL(32, _f32, float)
 ATTN_TILE_KERNEL(64, _f32, float)

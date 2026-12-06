@@ -1,0 +1,19 @@
+name: ZZ tile bisect (temporary)
+on: pull_request
+jobs:
+  bisect:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - run: system_profiler SPDisplaysDataType | head -20
+      - run: cargo test --profile ci -p rllm-backend-metal --test metal_vs_cpu --no-run
+      - run: |
+          for v in 0 1 2 3 4 5 6 7; do
+            for rep in 1 2 3; do
+              r=$(ZZ_TILE=$v cargo test --profile ci -p rllm-backend-metal --test metal_vs_cpu -q 2>&1 | grep "test result" | tail -1)
+              echo "variant $v (Q=$((v&1)) SPLIT=$((v>>1&1)) DIRECT=$((v>>2&1))) rep $rep: $r"
+            done
+          done

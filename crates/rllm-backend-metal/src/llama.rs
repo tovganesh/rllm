@@ -358,7 +358,13 @@ impl MetalLlama {
                 std::iter::once(format!("kv_write_{t}")).chain(
                     [32, 64, 96, 128]
                         .iter()
-                        .flat_map(move |hd| [format!("attention_hd{hd}_{t}"), format!("attention_tile32_hd{hd}_{t}")]),
+                        .flat_map(move |hd| {
+                            let mut v = vec![format!("attention_hd{hd}_{t}"), format!("attention_tile32_hd{hd}_{t}")];
+                            if matches!(hd, 32 | 64 | 128) {
+                                v.extend((0..8).map(|x| format!("attention_tile32_v{x}_hd{hd}_{t}")));
+                            }
+                            v
+                        }),
                 )
             })
             .collect();
@@ -1324,10 +1330,13 @@ impl LanguageModel for MetalLlama {
                 };
                 if !tiles.is_empty() {
                     // Dynamic threadgroup memory: K, then V, staging (KB x hd halves).
-                    let tg_bytes = (ATTN_KB * hd * 2) as u64;
+                    let tg_bytes = (2 * ATTN_KB * hd * 2).max(4 * 8 * hd * 4) as u64;
                     e.enc.set_threadgroup_memory_length(0, tg_bytes);
                     e.groups(
-                        self.pipeline(&format!("attention_tile32_hd{hd}_{}", self.kv_type)),
+                        self.pipeline(&match std::env::var("ZZ_TILE") {
+                            Ok(v) => format!("attention_tile32_v{v}_hd{hd}_{}", self.kv_type),
+                            Err(_) => format!("attention_tile32_hd{hd}_{}", self.kv_type),
+                        }),
                         &attn_args(b("tiles")),
                         (nq as u64, tiles.len() as u64, 1),
                         128,
