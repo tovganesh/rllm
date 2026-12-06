@@ -6,9 +6,8 @@
 //! (NeoX style, as in Qwen) have their Q/K weight rows reordered at load so the
 //! adjacent-pair rotation used here gives the same attention scores.
 
-use crate::config::LlamaConfig;
+use crate::config::{FfnActivation, LlamaConfig};
 use crate::init::SyntheticInit;
-use rllm_backend_cpu::ops::rope::precompute_rope_freqs;
 use rllm_core::{
     backend::{Backend, BlockTable},
     dtype::DType,
@@ -68,8 +67,14 @@ pub struct LlamaMlp {
 pub struct LlamaDecoderLayer {
     pub input_layernorm: Tensor,
     pub self_attn: LlamaAttention,
+    /// Pre-MLP RMSNorm (named after the Llama checkpoint; GGUF `ffn_norm`).
     pub post_attention_layernorm: Tensor,
     pub mlp: LlamaMlp,
+    /// Optional RMSNorm of the attention output before the residual add (Gemma's
+    /// `post_attention_norm`).
+    pub attn_out_norm: Option<Tensor>,
+    /// Optional RMSNorm of the MLP output before the residual add (Gemma's `post_ffw_norm`).
+    pub ffn_out_norm: Option<Tensor>,
 }
 
 /// Autoregressive causal language model with PagedAttention support.
@@ -82,6 +87,9 @@ pub struct LlamaModel<B: Backend> {
     pub lm_head: Tensor,
     pub cos_table: Tensor,
     pub sin_table: Tensor,
+    /// RoPE tables of the sliding-window layers when their base differs
+    /// ([`crate::ModelVariant::rope_theta_local`]).
+    pub local_rope: Option<(Tensor, Tensor)>,
     /// Storage type of the KV cache allocated by [`crate::LanguageModel::init_kv_cache`]:
     /// `F16` (default for loaded models, as in llama.cpp: half the memory and bandwidth)
     /// or `F32`. Executors that wrap this model (e.g. Metal) follow it.
@@ -127,16 +135,20 @@ impl<B: Backend> LlamaModel<B> {
                     up_proj: init.linear(inter, h, dev)?,
                     down_proj: init.linear(h, inter, dev)?,
                 },
+                attn_out_norm: None,
+                ffn_out_norm: None,
             });
         }
 
         let norm = init.norm_weight(h, dev)?;
         let lm_head = init.linear(config.vocab_size, h, dev)?;
 
-        let (cos_raw, sin_raw) = precompute_rope_freqs(head_dim, config.max_position_embeddings, config.rope_theta);
-        let table_shape = Shape::new(vec![config.max_position_embeddings, head_dim / 2]);
-        let cos_table = Tensor::from_f32(&cos_raw, table_shape.clone(), dev)?;
-        let sin_table = Tensor::from_f32(&sin_raw, table_shape, dev)?;
+        let (cos_table, sin_table) = rope_tables(head_dim, config.max_position_embeddings, config.rope_theta, None)?;
+        let local_rope = config
+            .variant
+            .rope_theta_local
+            .map(|theta| rope_tables(head_dim, config.max_position_embeddings, theta, None))
+            .transpose()?;
 
         let mut model = Self {
             config,
@@ -147,6 +159,7 @@ impl<B: Backend> LlamaModel<B> {
             lm_head,
             cos_table,
             sin_table,
+            local_rope,
             // Synthetic models keep an F32 cache so tests can compare against exact
             // references; loaded models default to F16 (`LoadOptions::kv_dtype`).
             kv_dtype: DType::F32,
@@ -343,10 +356,15 @@ impl<B: Backend> LlamaModel<B> {
         }
 
         let context_lens: Vec<usize> = batch.positions.iter().map(|&p| p + 1).collect();
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let variant = &self.config.variant;
+        let scale = variant.attention_scale.unwrap_or(1.0f32 / (head_dim as f32).sqrt());
+        let eps = self.config.rms_norm_eps;
 
         // 1. Token embeddings -> [num_rows, hidden_size]
         let mut hidden = self.backend.embedding(&self.embed_tokens, batch.tokens)?;
+        if let Some(s) = variant.embedding_scale {
+            hidden.as_mut_f32_slice()?.iter_mut().for_each(|x| *x *= s);
+        }
 
         // 2. Decoder layers
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -378,7 +396,6 @@ impl<B: Backend> LlamaModel<B> {
             }
 
             // Per-head Q/K RMSNorm (Qwen3): each head is one row of a [rows * heads, head_dim] view.
-            let eps = self.config.rms_norm_eps;
             let head_norm = |x: Tensor, heads: usize, w: &Option<Tensor>| -> Result<Tensor> {
                 let flat = x.reshape(Shape::new(vec![num_rows * heads, head_dim]))?;
                 let flat = match w {
@@ -390,9 +407,14 @@ impl<B: Backend> LlamaModel<B> {
             q = head_norm(q, num_q_heads, &attn.q_norm)?;
             k = head_norm(k, num_kv_heads, &attn.k_norm)?;
 
-            // Rotary embeddings, each row at its own absolute position.
-            self.backend
-                .rope(&mut q, &mut k, &self.cos_table, &self.sin_table, batch.positions)?;
+            // Rotary embeddings, each row at its own absolute position (local layers may
+            // use their own base).
+            let window = self.config.layer_window(layer_idx);
+            let (cos, sin) = match (&self.local_rope, window) {
+                (Some((c, s)), Some(_)) => (c, s),
+                _ => (&self.cos_table, &self.sin_table),
+            };
+            self.backend.rope(&mut q, &mut k, cos, sin, batch.positions)?;
 
             // Write every row's K and V into its sequence's physical cache slot (the
             // cache may be F32 or F16).
@@ -402,30 +424,54 @@ impl<B: Backend> LlamaModel<B> {
             write_kv(v_cache, v.as_f32_slice()?, batch, num_kv_heads, head_dim)?;
 
             // Causal paged attention: row i sees positions 0..=positions[i].
-            let attn_out =
-                self.backend
-                    .paged_attention(&q, k_cache, v_cache, batch.block_tables, &context_lens, scale)?;
+            let attn_out = self.backend.paged_attention_window(
+                &q,
+                k_cache,
+                v_cache,
+                batch.block_tables,
+                &context_lens,
+                scale,
+                window,
+            )?;
 
             let attn_flat = attn_out.reshape(Shape::new(vec![num_rows, q_dim]))?;
-            let attn_proj = self.backend.linear(&attn_flat, &layer.self_attn.o_proj)?;
+            let mut attn_proj = self.backend.linear(&attn_flat, &layer.self_attn.o_proj)?;
+            if let Some(w) = &layer.attn_out_norm {
+                attn_proj = self.backend.rms_norm(&attn_proj, w, eps)?;
+            }
             add_inplace(&mut hidden, &attn_proj)?;
 
-            // Post-attention RMSNorm + SwiGLU MLP
-            let ffn_normed =
-                self.backend
-                    .rms_norm(&hidden, &layer.post_attention_layernorm, self.config.rms_norm_eps)?;
-            let act = match layer.mlp.gate_up_proj.as_ref().filter(|_| use_fused) {
-                Some(gu) => {
+            // Pre-MLP RMSNorm + gated MLP (SiLU or GELU gate)
+            let ffn_normed = self.backend.rms_norm(&hidden, &layer.post_attention_layernorm, eps)?;
+            let inter = self.config.intermediate_size;
+            let act = match (
+                layer.mlp.gate_up_proj.as_ref().filter(|_| use_fused),
+                variant.ffn_activation,
+            ) {
+                (Some(gu), activation) => {
                     let fused = self.backend.linear(&ffn_normed, gu)?;
-                    swiglu_fused(&fused, self.config.intermediate_size, self.backend.device())?
+                    glu_fused(&fused, inter, activation, self.backend.device())?
                 }
-                None => {
+                (None, FfnActivation::Silu) => {
                     let gate = self.backend.linear(&ffn_normed, &layer.mlp.gate_proj)?;
                     let up = self.backend.linear(&ffn_normed, &layer.mlp.up_proj)?;
                     self.backend.swiglu(&gate, &up)?
                 }
+                (None, FfnActivation::GeluTanh) => {
+                    use rayon::prelude::*;
+                    let mut gate = self.backend.linear(&ffn_normed, &layer.mlp.gate_proj)?;
+                    let up = self.backend.linear(&ffn_normed, &layer.mlp.up_proj)?;
+                    gate.as_mut_f32_slice()?
+                        .par_chunks_mut(inter)
+                        .zip(up.as_f32_slice()?.par_chunks(inter))
+                        .for_each(|(g, u)| g.iter_mut().zip(u).for_each(|(g, &u)| *g = gelu_tanh(*g) * u));
+                    gate
+                }
             };
-            let ffn_out = self.backend.linear(&act, &layer.mlp.down_proj)?;
+            let mut ffn_out = self.backend.linear(&act, &layer.mlp.down_proj)?;
+            if let Some(w) = &layer.ffn_out_norm {
+                ffn_out = self.backend.rms_norm(&ffn_out, w, eps)?;
+            }
             add_inplace(&mut hidden, &ffn_out)?;
         }
 
@@ -546,6 +592,51 @@ fn split_columns(x: &Tensor, widths: &[usize; 3], dev: rllm_core::device::Device
         t(&parts[1], widths[1])?,
         t(&parts[2], widths[2])?,
     ))
+}
+
+/// GELU with the tanh approximation (as in Gemma and llama.cpp's `ggml_gelu`).
+#[inline]
+pub(crate) fn gelu_tanh(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + 0.044715 * x * x)).tanh())
+}
+
+/// RoPE cosine / sine tables `[max_positions, head_dim / 2]`.
+pub(crate) fn rope_tables(
+    head_dim: usize,
+    max_positions: usize,
+    theta: f32,
+    freq_factors: Option<&[f32]>,
+) -> Result<(Tensor, Tensor)> {
+    let (cos, sin) =
+        rllm_backend_cpu::ops::rope::precompute_rope_freqs_scaled(head_dim, max_positions, theta, freq_factors);
+    let shape = Shape::new(vec![max_positions, head_dim / 2]);
+    Ok((
+        Tensor::from_f32(&cos, shape.clone(), rllm_core::device::Device::Cpu)?,
+        Tensor::from_f32(&sin, shape, rllm_core::device::Device::Cpu)?,
+    ))
+}
+
+/// Gated activation over a fused `[rows, 2 * inter]` gate/up output: `act(gate) * up`.
+fn glu_fused(gu: &Tensor, inter: usize, act: FfnActivation, dev: rllm_core::device::Device) -> Result<Tensor> {
+    match act {
+        FfnActivation::Silu => swiglu_fused(gu, inter, dev),
+        FfnActivation::GeluTanh => {
+            use rayon::prelude::*;
+            let src = gu.as_f32_slice()?;
+            let rows = src.len() / (2 * inter);
+            let mut out = vec![0f32; rows * inter];
+            out.par_chunks_mut(inter)
+                .zip(src.par_chunks(2 * inter))
+                .for_each(|(o, r)| {
+                    let (g, u) = r.split_at(inter);
+                    for ((o, &g), &u) in o.iter_mut().zip(g).zip(u) {
+                        *o = gelu_tanh(g) * u;
+                    }
+                });
+            Tensor::from_f32(&out, Shape::new(vec![rows, inter]), dev)
+        }
+    }
 }
 
 /// SwiGLU over a fused `[rows, 2 * inter]` gate/up output: `silu(gate) * up`.

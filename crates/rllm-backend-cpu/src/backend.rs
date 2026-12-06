@@ -447,6 +447,19 @@ impl Backend for CpuBackend {
         context_lens: &[usize],
         scale: f32,
     ) -> Result<Tensor> {
+        self.paged_attention_window(q, k_cache, v_cache, block_tables, context_lens, scale, None)
+    }
+
+    fn paged_attention_window(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        block_tables: &[BlockTable],
+        context_lens: &[usize],
+        scale: f32,
+        window: Option<usize>,
+    ) -> Result<Tensor> {
         let q_dims = q.dims(); // [num_rows, num_heads_q, head_dim]
         if q_dims.len() != 3 {
             return Err(RllmError::BackendError(format!(
@@ -493,7 +506,11 @@ impl Backend for CpuBackend {
         // heads that share the KV head, reading each cached key/value once. Items are
         // batched so short-context decode does not pay fork/join overhead.
         let group_len = heads_per_group * head_dim;
-        let max_ctx = context_lens.iter().copied().max().unwrap_or(1);
+        let max_ctx = context_lens
+            .iter()
+            .map(|&l| window.map_or(l, |w| l.min(w)))
+            .max()
+            .unwrap_or(1);
         let min_items = (crate::ops::ELEMENTWISE_GRAIN / (max_ctx * group_len).max(1)).max(1);
         let run_items = |t: usize, items: &mut [f32]| {
             for (j, out_group) in items.chunks_mut(group_len).enumerate() {
@@ -507,6 +524,7 @@ impl Backend for CpuBackend {
                     v_slice,
                     &block_tables[row],
                     context_lens[row],
+                    window.map_or(0, |w| context_lens[row].saturating_sub(w)),
                     kv_head,
                     num_heads_kv,
                     head_dim,

@@ -8,7 +8,7 @@
 
 use rllm_backend_cpu::CpuBackend;
 use rllm_core::{backend::BlockTable, device::Device, dtype::DType, shape::Shape, tensor::Tensor};
-use rllm_models::{ForwardBatch, LlamaConfig, LlamaModel};
+use rllm_models::{FfnActivation, ForwardBatch, LlamaConfig, LlamaModel, ModelVariant};
 use std::sync::Arc;
 
 const TOL: f32 = 2e-4;
@@ -25,6 +25,7 @@ fn config() -> LlamaConfig {
         rope_theta: 10000.0,
         max_position_embeddings: 128,
         attention_head_dim: None,
+        variant: Default::default(),
     }
 }
 
@@ -121,12 +122,25 @@ fn reference_logits(m: &LlamaModel<CpuBackend>, tokens: &[u32]) -> Vec<Vec<f32>>
     };
     let embed = f32s(&m.embed_tokens);
 
+    let v = &c.variant;
+    let emb_scale = v.embedding_scale.unwrap_or(1.0);
     let mut x: Vec<Vec<f32>> = tokens
         .iter()
-        .map(|&t| embed[t as usize * h..(t as usize + 1) * h].to_vec())
+        .map(|&t| {
+            embed[t as usize * h..(t as usize + 1) * h]
+                .iter()
+                .map(|e| e * emb_scale)
+                .collect()
+        })
         .collect();
+    let att_scale = v.attention_scale.unwrap_or(1.0 / (hd as f32).sqrt());
 
-    for layer in &m.layers {
+    for (il, layer) in m.layers.iter().enumerate() {
+        let window = c.layer_window(il);
+        let theta = match window {
+            Some(_) => v.rope_theta_local.unwrap_or(c.rope_theta),
+            None => c.rope_theta,
+        };
         let (wq, wk, wv, wo) = (
             f32s(&layer.self_attn.q_proj),
             f32s(&layer.self_attn.k_proj),
@@ -157,8 +171,8 @@ fn reference_logits(m: &LlamaModel<CpuBackend>, tokens: &[u32]) -> Vec<Vec<f32>>
             add(&mut v, &bv);
             head_norm(&mut q, &nq_w);
             head_norm(&mut k, &nk_w);
-            rope(&mut q, hd, t, c.rope_theta);
-            rope(&mut k, hd, t, c.rope_theta);
+            rope(&mut q, hd, t, theta);
+            rope(&mut k, hd, t, theta);
             qs.push(q);
             ks.push(k);
             vs.push(v);
@@ -169,23 +183,28 @@ fn reference_logits(m: &LlamaModel<CpuBackend>, tokens: &[u32]) -> Vec<Vec<f32>>
             for head in 0..nq {
                 let kvh = head / (nq / nkv);
                 let q = &qs[t][head * hd..(head + 1) * hd];
-                let scores: Vec<f32> = (0..=t)
+                // Keys `t - window + 1 ..= t` with a sliding window.
+                let first = window.map_or(0, |w| (t + 1).saturating_sub(w));
+                let scores: Vec<f32> = (first..=t)
                     .map(|s| {
                         let k = &ks[s][kvh * hd..(kvh + 1) * hd];
-                        q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt()
+                        q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * att_scale
                     })
                     .collect();
                 let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
                 let sum: f32 = exps.iter().sum();
-                for (s, e) in exps.iter().enumerate() {
-                    let v = &vs[s][kvh * hd..(kvh + 1) * hd];
+                for (i, e) in exps.iter().enumerate() {
+                    let v = &vs[first + i][kvh * hd..(kvh + 1) * hd];
                     for d in 0..hd {
                         attn[head * hd + d] += e / sum * v[d];
                     }
                 }
             }
-            let proj = linear(&wo, &attn, h);
+            let mut proj = linear(&wo, &attn, h);
+            if let Some(w) = &layer.attn_out_norm {
+                proj = rms_norm(&proj, &f32s(w), c.rms_norm_eps);
+            }
             for d in 0..h {
                 x[t][d] += proj[d];
             }
@@ -193,8 +212,22 @@ fn reference_logits(m: &LlamaModel<CpuBackend>, tokens: &[u32]) -> Vec<Vec<f32>>
             let xn = rms_norm(&x[t], &ln2, c.rms_norm_eps);
             let g = linear(&wg, &xn, c.intermediate_size);
             let u = linear(&wu, &xn, c.intermediate_size);
-            let a: Vec<f32> = g.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
-            let ffn = linear(&wd, &a, h);
+            let a: Vec<f32> = g
+                .iter()
+                .zip(&u)
+                .map(|(&g, u)| match v.ffn_activation {
+                    FfnActivation::Silu => g / (1.0 + (-g).exp()) * u,
+                    FfnActivation::GeluTanh => {
+                        0.5 * g
+                            * (1.0 + ((2.0f32 / std::f32::consts::PI).sqrt() * (g + 0.044715 * g * g * g)).tanh())
+                            * u
+                    }
+                })
+                .collect();
+            let mut ffn = linear(&wd, &a, h);
+            if let Some(w) = &layer.ffn_out_norm {
+                ffn = rms_norm(&ffn, &f32s(w), c.rms_norm_eps);
+            }
             for d in 0..h {
                 x[t][d] += ffn[d];
             }
@@ -252,6 +285,44 @@ const TOKENS: [u32; 11] = [5, 17, 3, 42, 8, 8, 61, 0, 29, 13, 50];
 #[test]
 fn prefill_matches_reference_at_every_position() {
     check_prefill(&model());
+}
+
+/// Gemma-3-style decoder: GELU gate, scaled embeddings, a custom attention scale,
+/// post-attention / post-MLP norms, and a 3-key sliding window with its own RoPE base on
+/// every layer but the last of each pair (layer 0 local, layer 1 global).
+fn gemma_model() -> LlamaModel<CpuBackend> {
+    let cfg = LlamaConfig {
+        attention_head_dim: Some(16),
+        variant: ModelVariant {
+            ffn_activation: FfnActivation::GeluTanh,
+            embedding_scale: Some(1.7),
+            attention_scale: Some(0.2),
+            sliding_window: Some(3),
+            sliding_window_pattern: 2,
+            rope_theta_local: Some(37.0),
+        },
+        ..config()
+    };
+    let (h, hd) = (cfg.hidden_size, 16);
+    let mut m = LlamaModel::new_seeded(cfg, Arc::new(CpuBackend), 9).unwrap();
+    let vec = |v: Vec<f32>| Some(Tensor::from_f32(&v, Shape::new(vec![v.len()]), Device::Cpu).unwrap());
+    for (i, layer) in m.layers.iter_mut().enumerate() {
+        let seed = 50 * i as u64;
+        layer.self_attn.q_norm = vec(seeded(hd, seed + 1, 0.5).iter().map(|v| 1.0 + v).collect());
+        layer.self_attn.k_norm = vec(seeded(hd, seed + 2, 0.5).iter().map(|v| 1.0 + v).collect());
+        layer.attn_out_norm = vec(seeded(h, seed + 3, 0.5).iter().map(|v| 1.0 + v).collect());
+        layer.ffn_out_norm = vec(seeded(h, seed + 4, 0.5).iter().map(|v| 1.0 + v).collect());
+    }
+    m
+}
+
+#[test]
+fn gemma_style_decoder_matches_reference() {
+    let m = gemma_model();
+    assert_eq!(m.config.layer_window(0), Some(3));
+    assert_eq!(m.config.layer_window(1), None);
+    check_prefill(&m);
+    check_prefill_then_decode(&m);
 }
 
 #[test]

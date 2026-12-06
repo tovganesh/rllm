@@ -180,6 +180,7 @@ pub fn paged_attention_kv_group(
     v_cache: KvData<'_>,
     block_table: &BlockTable,
     context_len: usize,
+    first: usize,
     kv_head_idx: usize,
     num_heads_kv: usize,
     head_dim: usize,
@@ -190,27 +191,36 @@ pub fn paged_attention_kv_group(
     let block_size = block_table.block_size;
     let block_stride = num_heads_kv * block_size * head_dim;
     let head_off = kv_head_idx * block_size * head_dim;
+    // Positions `first..context_len` are visible (`first > 0` with a sliding window).
+    let first = first.min(context_len.saturating_sub(1));
+    let len = context_len - first;
+
+    // Visits every visible position: (index in 0..len, offset of its key/value).
+    let visit = |f: &mut dyn FnMut(usize, usize)| {
+        let mut pos = first - first % block_size;
+        for &phys in &block_table.block_ids[first / block_size..] {
+            if pos >= context_len {
+                break;
+            }
+            let base = phys * block_stride + head_off;
+            for t in pos.max(first) - pos..block_size.min(context_len - pos) {
+                f(pos + t - first, base + t * head_dim);
+            }
+            pos += block_size;
+        }
+    };
 
     // 1. Logits for every (query head, position), position-major within each head.
-    let mut logits = vec![0f32; group * context_len];
-    let mut pos = 0;
-    for &phys in &block_table.block_ids {
-        if pos >= context_len {
-            break;
+    let mut logits = vec![0f32; group * len];
+    visit(&mut |i, off| {
+        for g in 0..group {
+            let q = &q_group[g * head_dim..(g + 1) * head_dim];
+            logits[g * len + i] = k_cache.dot(q, off) * scale;
         }
-        let n = block_size.min(context_len - pos);
-        let base = phys * block_stride + head_off;
-        for t in 0..n {
-            for g in 0..group {
-                let q = &q_group[g * head_dim..(g + 1) * head_dim];
-                logits[g * context_len + pos + t] = k_cache.dot(q, base + t * head_dim) * scale;
-            }
-        }
-        pos += n;
-    }
+    });
 
     // 2. Softmax per query head.
-    for row in logits.chunks_mut(context_len) {
+    for row in logits.chunks_mut(len) {
         let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0f32;
         for l in row.iter_mut() {
@@ -223,21 +233,12 @@ pub fn paged_attention_kv_group(
 
     // 3. Weighted sum of values, one pass over V for all heads of the group.
     out_group.fill(0.0);
-    let mut pos = 0;
-    for &phys in &block_table.block_ids {
-        if pos >= context_len {
-            break;
+    visit(&mut |i, off| {
+        for g in 0..group {
+            let w = logits[g * len + i];
+            v_cache.axpy(&mut out_group[g * head_dim..(g + 1) * head_dim], w, off);
         }
-        let n = block_size.min(context_len - pos);
-        let base = phys * block_stride + head_off;
-        for t in 0..n {
-            for g in 0..group {
-                let w = logits[g * context_len + pos + t];
-                v_cache.axpy(&mut out_group[g * head_dim..(g + 1) * head_dim], w, base + t * head_dim);
-            }
-        }
-        pos += n;
-    }
+    });
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ pub mod wordpiece;
 
 pub use bpe::{BpeTokenizer, StreamDecoder};
 pub use chat::{ChatMessage, ChatTemplate};
-pub use config::{BertConfig, BertPooling, LlamaConfig};
+pub use config::{BertConfig, BertPooling, FfnActivation, LlamaConfig, ModelVariant};
 pub use embedding::{BertEmbeddingModel, EmbeddingTokenizer, TextEmbedder};
 pub use gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue, MappedGguf};
 pub use llama::{ForwardBatch, LlamaModel};

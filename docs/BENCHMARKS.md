@@ -56,6 +56,28 @@ Throughput on the M4 (`bench_vs_llamacpp.py --reps 5`, 4 CPU threads):
 
 Qwen3 on Metal at 512 tokens (0.88x) is the one gap; its 128-wide heads make prefill attention a larger share of the pass than in the other models.
 
+### Gemma 3 (`gemma3` architecture, CPU)
+
+Checked on gemma-3-1b-it Q8_0 (`gemma3_matches_references` in `crates/rllm-models/tests/real_model.rs`):
+
+| Check | M4 | x86 AVX2 (Rosetta) |
+| :--- | :--- | :--- |
+| Tokenizer (SentencePiece, 262k vocab) vs `llama-tokenize`, 27 cases | identical | not run (target-independent code) |
+| Chat template vs llama-server `/apply-template` | identical | identical |
+| Perplexity, ctx 512 (window never truncates) vs `llama-perplexity` | +0.02% | −0.57% |
+| Perplexity, ctx 1024 (window truncates every scored token) vs `scripts/gemma3_reference.py` | −0.03% | +0.11% |
+| Greedy: largest gap to the closer of llama.cpp's CPU / Metal completions | 0.00 logits | 0.30 |
+
+At ctx 1024 llama.cpp's perplexity (14.015) is 2.4% above the independent NumPy reference (13.681, chunk 2: 17.50 vs 16.73), while rllm gives 13.677. llama.cpp agrees with both at sliding windows ≤ 384 and ≥ 640 (overridden with `--override-kv gemma3.attention.sliding_window=int:N`) but not between 448 and 513, so its drift is specific to windows near half the context. llama.cpp's own CPU and Metal backends disagree on two of the four greedy prompts (near-ties 0.3–0.5 logits apart), hence the two-backend greedy check.
+
+Throughput on the M4 CPU (`bench_vs_llamacpp.py --reps 3`, 4 threads):
+
+| model | device | test | llama.cpp t/s | rllm t/s | rllm / llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: |
+| gemma-3-1b-it-Q8_0 | cpu | pp128 | 536 | 586 | 1.09x |
+| gemma-3-1b-it-Q8_0 | cpu | pp512 | 479 | 604 | 1.26x |
+| gemma-3-1b-it-Q8_0 | cpu | tg128 | 65 | 76 | 1.16x |
+
 ### Head-to-head on an Apple M4 (latest)
 
 `python3 scripts/bench_vs_llamacpp.py --device {cpu,metal} <models>`: llama-bench (`-ngl 0` / `-ngl 99`) vs `rllm bench --model`, pp = one forward pass over N tokens, tg = per-token decode, 3 repetitions, 4 CPU threads. Ratios above 1.00x mean rllm is faster. Single runs vary by a few percent (llama.cpp's Metal tg128 on SmolLM2 ranged 283–347 tok/s across runs). The `.requant` Llama-3.2-1B files were made from the Q8_0 file with `llama-quantize --allow-requantize`; both engines load the same file.

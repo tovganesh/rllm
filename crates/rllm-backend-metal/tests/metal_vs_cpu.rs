@@ -28,6 +28,7 @@ fn config() -> LlamaConfig {
         rope_theta: 10000.0,
         max_position_embeddings: 256,
         attention_head_dim: None,
+        variant: Default::default(),
     }
 }
 
@@ -342,6 +343,7 @@ fn metal_split_context_decode_matches_cpu() {
             num_key_value_heads: kv_heads,
             max_position_embeddings: 1024,
             attention_head_dim: None,
+            variant: Default::default(),
             ..config()
         };
         check_split_context_decode(cfg);

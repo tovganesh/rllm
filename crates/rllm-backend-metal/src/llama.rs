@@ -262,6 +262,18 @@ impl MetalLlama {
             Device::system_default().ok_or_else(|| RllmError::BackendError("No Metal device available".to_string()))?;
         let c = model.config.clone();
         let hd = c.head_dim();
+        if c.variant != rllm_models::ModelVariant::default()
+            || model
+                .layers
+                .iter()
+                .any(|l| l.attn_out_norm.is_some() || l.ffn_out_norm.is_some())
+        {
+            return Err(RllmError::BackendError(
+                "the Metal executor does not support this architecture yet (Gemma 3: GELU, sliding-window \
+                 layers, post-norms); use --device cpu"
+                    .to_string(),
+            ));
+        }
         if !hd.is_multiple_of(32)
             || hd > 128
             || !c.hidden_size.is_multiple_of(32)

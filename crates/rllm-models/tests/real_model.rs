@@ -148,10 +148,10 @@ fn tokenizer_matches_llama_cpp() {
 /// kernels sum in the same order). Otherwise — other targets, where the portable kernels
 /// round differently, or models with many near-ties (Qwen3-0.6B has several within 0.1
 /// logits, which flip with the KV cache precision) — llama.cpp's completion is fed through
-/// the same single-token decode path and its token must be within 0.25 logits of rllm's
+/// the same single-token decode path and its token must be within `tol` logits of rllm's
 /// argmax at every step (as in `check_teacher_forced`; kernel bugs move logits by whole
 /// units).
-fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str, exact: bool) {
+fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str, exact: bool, tol: f32) {
     let fx = fixture(fixture_name);
     for case in fx["cases"].as_array().unwrap() {
         let prompt = case["prompt"].as_str().unwrap();
@@ -170,7 +170,7 @@ fn check_greedy(b: &GgufBundle<CpuBackend>, fixture_name: &str, exact: bool) {
                 &prompt[..prompt.len().min(24)]
             );
             assert!(
-                gap <= 0.25,
+                gap <= tol,
                 "[{fixture_name}] {prompt:?}: llama.cpp token {gap:.4} logits below rllm's argmax"
             );
         }
@@ -193,7 +193,7 @@ fn completion_tokens(b: &GgufBundle<CpuBackend>, prompt: &str, completion: &str)
 #[test]
 fn greedy_generation_matches_llama_cpp() {
     let Some(b) = bundle() else { return };
-    check_greedy(b, "smollm2_greedy.json", true);
+    check_greedy(b, "smollm2_greedy.json", true, 0.25);
 }
 
 /// Teacher-forced check: run llama.cpp's completion through rllm in one prefill and
@@ -482,7 +482,7 @@ fn other_architectures_match_llama_cpp() {
             .stop_token_ids
             .contains(&b.tokenizer.token_id("<|im_end|>").unwrap()));
 
-        check_greedy(&b, &format!("{prefix}_greedy.json"), false);
+        check_greedy(&b, &format!("{prefix}_greedy.json"), false, 0.25);
 
         let tokens = b.tokenizer.encode(&text, true, false);
         let bos = if b.tokenizer.add_bos {
@@ -575,7 +575,7 @@ fn sentencepiece_llama_matches_llama_cpp() {
             .collect();
         assert_eq!(b.tokenizer.encode(text, true, true), expected, "tokens of {text:?}");
     }
-    check_greedy(&b, "stories15m_greedy.json", false);
+    check_greedy(&b, "stories15m_greedy.json", false, 0.25);
 
     let fx = fixture("stories15m_perplexity.json");
     let ctx = fx["ctx"].as_u64().unwrap() as usize;
@@ -591,4 +591,89 @@ fn sentencepiece_llama_matches_llama_cpp() {
         rel * 100.0
     );
     assert!(rel.abs() < 0.01, "perplexity {got:.4} vs llama.cpp {expected:.4}");
+}
+
+/// Gemma 3 1B (`gemma3`: GELU gate, post-norms, scaled embeddings, 512-token sliding
+/// window on 5 of every 6 layers) against llama.cpp: chat template, greedy completions,
+/// and perplexity at ctx 512 (no window truncation; llama.cpp) and ctx 1024 (the window
+/// truncates for every scored token; compared with `scripts/gemma3_reference.py`, an
+/// independent NumPy implementation, because llama.cpp drifts there). Skipped when
+/// `models/gemma-3-1b-it-Q8_0.gguf` is absent (see `sentencepiece_tokenizer_matches_llama_cpp`).
+#[test]
+fn gemma3_matches_references() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("models/gemma-3-1b-it-Q8_0.gguf");
+    if !path.exists() {
+        eprintln!("skipping: {} not found", path.display());
+        return;
+    }
+    let b = GgufBundle::load(
+        &path,
+        Arc::new(CpuBackend),
+        &LoadOptions {
+            max_context: Some(1024),
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(b.model.config.layer_window(0), Some(512));
+    assert_eq!(b.model.config.layer_window(5), None);
+
+    // llama.cpp renders the template without the leading <bos> (the tokenizer adds it).
+    let greedy_fx = fixture("gemma3_greedy.json");
+    let chat_prompt = greedy_fx["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["prompt"].as_str().unwrap())
+        .find(|p| p.starts_with("<start_of_turn>"))
+        .unwrap();
+    let msg = ChatMessage::new("user", "What is the boiling point of water at sea level?");
+    assert_eq!(b.chat_template.render(&[msg], true).unwrap(), chat_prompt);
+    // Gemma 3 has near-ties that llama.cpp's own CPU and Metal backends resolve
+    // differently ("return" vs "a" on the Fibonacci prompt, "It’s" vs "It's" in the chat
+    // answer, 0.3-0.6 logits apart), and others (0.30 on the Rust prompt with rllm's x86
+    // kernels). For at least one of the two llama.cpp backends, its completion must be
+    // within 0.5 logits of rllm's argmax at every step; kernel bugs move logits by whole
+    // units.
+    let metal_fx = fixture("gemma3_greedy_metal.json");
+    for (cpu, metal) in greedy_fx["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(metal_fx["cases"].as_array().unwrap())
+    {
+        let prompt = cpu["prompt"].as_str().unwrap();
+        let ids = b.tokenizer.encode(prompt, true, true);
+        let gap = |case: &Value| {
+            let completion = completion_tokens(&b, prompt, case["completion"].as_str().unwrap());
+            greedy(&b.model, &ids, completion.len(), &[], Some(&completion)).1
+        };
+        let (g_cpu, g_metal) = (gap(cpu), gap(metal));
+        eprintln!(
+            "[gemma3] {:?}: gap {g_cpu:.4} (llama.cpp CPU) / {g_metal:.4} (Metal)",
+            &prompt[..prompt.len().min(24)]
+        );
+        assert!(
+            g_cpu.min(g_metal) <= 0.5,
+            "{prompt:?}: llama.cpp tokens {g_cpu:.4} / {g_metal:.4} logits below rllm's argmax"
+        );
+    }
+
+    let fx = fixture("gemma3_perplexity.json");
+    let text = std::fs::read_to_string(root.join(fx["text"].as_str().unwrap())).unwrap();
+    let tokens = b.tokenizer.encode(&text, true, false);
+    for case in fx["cases"].as_array().unwrap() {
+        let ctx = case["ctx"].as_u64().unwrap() as usize;
+        let got = rllm_models::perplexity(&b.model, &tokens, ctx, b.tokenizer.bos_token_id)
+            .unwrap()
+            .ppl;
+        let expected = case["ppl"].as_f64().unwrap();
+        let rel = (got - expected) / expected;
+        eprintln!(
+            "[gemma3 ctx {ctx}] PPL rllm {got:.4} vs {expected:.4} ({:+.2}%)",
+            rel * 100.0
+        );
+        assert!(rel.abs() < 0.01, "ctx {ctx}: perplexity {got:.4} vs {expected:.4}");
+    }
 }

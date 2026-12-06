@@ -58,6 +58,7 @@ impl StubModel {
                 rope_theta: 10000.0,
                 max_position_embeddings: 512,
                 attention_head_dim: None,
+                variant: Default::default(),
             },
             peak,
             pass_us,
