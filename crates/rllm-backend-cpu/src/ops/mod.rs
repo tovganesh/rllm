@@ -3,6 +3,7 @@ pub mod blas;
 pub mod f16w;
 pub mod gemm;
 pub mod kdot;
+pub mod kmm;
 pub mod norm;
 pub mod paged_attn;
 pub mod qdot;

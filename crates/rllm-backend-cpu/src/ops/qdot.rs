@@ -584,6 +584,10 @@ pub fn linear_quantized(fmt: QFormat, weight: &[u8], x: &[f32], out: &mut [f32],
     if fmt == QFormat::Q8_0 && super::repack::gemm_q8_0_i8mm(weight, x, out, m, n, k).is_some() {
         return;
     }
+    // K-quants with i8mm: SMMLA on pairs of weight rows unpacked on the fly.
+    if super::kmm::gemm_k_i8mm(fmt, weight, x, out, m, n, k).is_some() {
+        return;
+    }
     let a = Acts::new(fmt, x); // m rows of nb blocks each, contiguous
 
     // Compute [N, M] so each task writes a contiguous slab, then transpose.
@@ -800,6 +804,30 @@ mod tests {
             gemv_quantized(QFormat::Q8_0, &w, &x[i * k..(i + 1) * k], &mut row, n, k);
             for (b, g) in batched[i * n..(i + 1) * n].iter().zip(&row) {
                 assert!((b - g).abs() <= 1e-4 * g.abs().max(1.0), "row {i}: {b} vs {g}");
+            }
+        }
+    }
+
+    /// The K-quant batched path (i8mm `SMMLA` where available) against per-row decode.
+    #[test]
+    fn batched_k_quant_linear_matches_per_row_gemv() {
+        use crate::ops::quant::{quantize_f32_to_q4_k, quantize_f32_to_q5_k, quantize_f32_to_q6_k};
+        let (m, n, k) = (5, 7, 512);
+        let wf = data(n * k, 5);
+        for (fmt, w) in [
+            (QFormat::Q4K, quantize_f32_to_q4_k(&wf)),
+            (QFormat::Q5K, quantize_f32_to_q5_k(&wf)),
+            (QFormat::Q6K, quantize_f32_to_q6_k(&wf)),
+        ] {
+            let x = data(m * k, 6);
+            let mut batched = vec![0f32; m * n];
+            linear_quantized(fmt, &w, &x, &mut batched, m, n, k);
+            for i in 0..m {
+                let mut row = vec![0f32; n];
+                gemv_quantized(fmt, &w, &x[i * k..(i + 1) * k], &mut row, n, k);
+                for (b, g) in batched[i * n..(i + 1) * n].iter().zip(&row) {
+                    assert!((b - g).abs() <= 1e-4 * g.abs().max(1.0), "{fmt:?} row {i}: {b} vs {g}");
+                }
             }
         }
     }

@@ -48,14 +48,16 @@ fn x86_tiles() -> bool {
     }
 }
 
-/// Whether a batch of `m` rows against a repacked `Q4_0` or a `Q8_0` `[n, k]` weight
-/// should use the i8mm integer GEMM rather than dequantization + F32 GEMM. Measured on
-/// an M4: i8mm is 3-6x faster than per-row SDOT below 32 rows; from 32 to ~192 rows it
-/// beats dequantize + Accelerate only for large matrices (Llama-3.2-1B Q4_0: +12% at
-/// 128 prompt tokens, +65% at 64; Q8_0: 2x at 32, +29% at 64, even at 128), whose F32
-/// copies spill out of cache, and loses on small ones (SmolLM2-135M: -25% at 128).
-fn use_i8mm(m: usize, n: usize, k: usize) -> bool {
-    has_i8mm() && (m < BATCHED_F32_MIN_ROWS || (m < 192 && n * k >= 1 << 22))
+/// Whether a batch of `m` rows against a repacked `Q4_0`, `Q8_0` or K-quant `[n, k]`
+/// weight should use the i8mm integer GEMM rather than dequantization + F32 GEMM.
+/// Measured on an M4: i8mm is 3-6x faster than per-row SDOT below 32 rows (K-quants:
+/// 1.1-1.7x); from 32 rows up to `max_rows` it beats dequantize + Accelerate only for
+/// large matrices (Llama-3.2-1B Q4_0: +12% at 128 prompt tokens, +65% at 64; Q8_0: 2x
+/// at 32, +29% at 64, even at 128; Q4_K on all 10 cores: +60% at 64, +27% at 128, +10%
+/// at 256, -9% at 384; with 4 threads +27% at 64, -17% at 128), whose F32 copies spill
+/// out of cache, and loses on small ones (SmolLM2-135M: -25% at 128).
+fn use_i8mm(m: usize, n: usize, k: usize, max_rows: usize) -> bool {
+    has_i8mm() && (m < BATCHED_F32_MIN_ROWS || (m < max_rows && n * k >= 1 << 22))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,7 +188,17 @@ impl Backend for CpuBackend {
         }
         let repacked = dtype == DType::Q4_0x4;
         let small = m < BATCHED_F32_MIN_ROWS || !DEQUANT_BATCHES;
-        let integer_path = small || ((repacked || fmt == Some(QFormat::Q8_0)) && use_i8mm(m, n, k));
+        // Largest batch for the i8mm GEMM (see `use_i8mm`); 0 for formats without one.
+        let i8mm_rows = match fmt {
+            _ if repacked => 192,
+            Some(QFormat::Q8_0) => 192,
+            // The integer GEMM scales with the cores it runs on, Accelerate much less:
+            // the cut-over is ~32 rows per thread (320 on all 10 cores of an M4, ~100
+            // with `--threads 4`).
+            Some(QFormat::Q4K | QFormat::Q5K | QFormat::Q6K) => 28 * crate::threads::gemm_threads(m * n * k),
+            _ => 0,
+        };
+        let integer_path = small || use_i8mm(m, n, k, i8mm_rows);
         if dtype == DType::F16 && small {
             // F16 weights (F16 GGUF files) stay F16: half the bytes of F32 per token.
             if m == 1 {

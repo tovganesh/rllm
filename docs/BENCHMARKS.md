@@ -122,6 +122,20 @@ Q5_K weights run natively since PR #45; before, the loader converted them to Q8_
 
 Against the previous Q8_0 conversion (same file, interleaved runs, default threads): decode +24% on Metal (79 -> 98 tok/s) and +26% on CPU (74 -> 94 tok/s). Metal prompts are -3% at 128-512 tokens (+1% at 16). CPU prompts are -3% at 512 tokens but -29% at 128 and -37% at 64: Q8_0 batches use i8mm `SMMLA`, the K-quants use `SDOT` (the same gap Q4_K_M has). Perplexity of SmolLM2-135M Q5_K_M (where only `ffn_down` is Q5_K; 576-wide rows fall back to Q5_1, still converted to Q8_0): CPU -0.04% vs llama.cpp (-0.05% before), Metal +0.17% (+0.22% before).
 
+### K-quant prompts on i8mm (Llama-3.2-1B, Apple M4 CPU)
+
+Since PR #46, CPU batches of Q4_K / Q5_K / Q6_K weights use i8mm `SMMLA` (`ops/kmm.rs`) instead of per-row `SDOT` (2–31 rows) or dequantize + Accelerate (32+ rows). Activations are quantized to `Q8_K` and packed in row pairs (16-byte loads are the 2×8 left operand). Two weight rows are unpacked per tile (nibbles, Q5_K fifth bits, Q6_K high bits and `-32`) and interleaved with 64-bit zips, so the weight needs no second copy. Each 2×2 tile of sub-block sums is scaled by both rows' sub-block scales in int32 (one `TBL` builds the scale vector), and the Q4_K / Q5_K mins are applied once per super-block from the activations' per-32 sums. Micro-benchmark (`kmm::bench::kmm_bench`, 2048×2048 + 8192×2048 + 2048×8192, all cores): 1.1–1.7x faster than `SDOT` at 2–16 rows, 2.7–3x at 32–256. It beats dequantize + Accelerate up to ~256 rows on all 10 cores, but only up to ~100 rows with `--threads 4`, so the batch limit is 28 rows per GEMM thread.
+
+Interleaved A/B against main (default threads, 2 rounds each):
+
+| model | pp16 | pp64 | pp128 | pp256 | pp512 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Llama-3.2-1B Q4_K_M | 232 → 414 (+78%) | 277 → 441 (+59%) | 381 → 483 (+27%) | 437 → 479 (+10%) | 516 → 514 |
+| Llama-3.2-1B Q5_K_M | 220 → 376 (+71%) | 266 → 422 (+59%) | 374 → 453 (+21%) | | |
+| SmolLM2-135M Q4_K_M | 1,911 → 2,124 (+11%) | | 3,043 → 3,035 | | |
+
+SmolLM2's matrices are below the size limit for 32+ rows, so only its short prompts change. Decode, Q8_0 and `--threads 4` at 128 tokens are unchanged. llama.cpp (`llama-bench`, 4 threads, BLAS) runs these prompts at 167 tok/s (Q4_K_M) and 252–258 (Q5_K_M) from 16 to 128 tokens, so rllm is now 2.5–2.9x ahead on Q4_K_M and 1.5–1.8x on Q5_K_M. Perplexity (128-token chunks of the README and architecture notes): Q4_K_M 62.065 → 62.088, Q5_K_M 60.120 → 60.205, from `Q8_K` activation rounding instead of F32 GEMM. Tests: the GEMM against the scalar K-quant dots on random blocks (all bit patterns, negative Q6_K scales), with odd row counts on both sides; mutations of the Q5_K high bits, the Q6_K sign extension and offset, the mins, the per-32 sums, the odd-row store and the odd-weight-row tail all fail it.
+
 ### Head-to-head on an Apple M4 (latest)
 
 `python3 scripts/bench_vs_llamacpp.py --device {cpu,metal} <models>`: llama-bench (`-ngl 0` / `-ngl 99`) vs `rllm bench --model`, pp = one forward pass over N tokens, tg = per-token decode, 3 repetitions, 4 CPU threads. Ratios above 1.00x mean rllm is faster. Single runs vary by a few percent (llama.cpp's Metal tg128 on SmolLM2 ranged 283–347 tok/s across runs). The `.requant` Llama-3.2-1B files were made from the Q8_0 file with `llama-quantize --allow-requantize`; both engines load the same file.
