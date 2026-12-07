@@ -207,6 +207,43 @@ pub fn dequantize_q4_1(src: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Quantizes `src` (length a multiple of 32) to `Q4_1` blocks like llama.cpp's
+/// `quantize_row_q4_1_ref`: `d = (max - min) / 15`, `m = min`.
+pub fn quantize_f32_to_q4_1(src: &[f32]) -> Vec<u8> {
+    quantize_f32_to_type1(src, false)
+}
+
+/// Quantizes `src` (length a multiple of 32) to `Q5_1` blocks like llama.cpp's
+/// `quantize_row_q5_1_ref`: `d = (max - min) / 31`, `m = min`.
+pub fn quantize_f32_to_q5_1(src: &[f32]) -> Vec<u8> {
+    quantize_f32_to_type1(src, true)
+}
+
+fn quantize_f32_to_type1(src: &[f32], q5: bool) -> Vec<u8> {
+    let (levels, bytes) = if q5 { (31.0f32, 24) } else { (15.0, 20) };
+    let mut out = vec![0u8; src.len() / 32 * bytes];
+    for (x, blk) in src.chunks_exact(32).zip(out.chunks_exact_mut(bytes)) {
+        let min = x.iter().fold(f32::INFINITY, |a, &v| a.min(v));
+        let max = x.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+        let d = (max - min) / levels;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        blk[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        blk[2..4].copy_from_slice(&f16::from_f32(min).to_le_bytes());
+        let q = |v: f32| (((v - min) * id + 0.5) as u32).min(levels as u32);
+        let qs_off = if q5 { 8 } else { 4 };
+        let mut qh = 0u32;
+        for j in 0..16 {
+            let (a, b) = (q(x[j]), q(x[j + 16]));
+            blk[qs_off + j] = ((a & 0x0F) | ((b & 0x0F) << 4)) as u8;
+            qh |= ((a >> 4) & 1) << j | ((b >> 4) & 1) << (j + 16);
+        }
+        if q5 {
+            blk[4..8].copy_from_slice(&qh.to_le_bytes());
+        }
+    }
+    out
+}
+
 /// Dequantizes `Q5_0` blocks (32 values / 22 bytes: scale, 32 high bits, 16 nibble bytes).
 pub fn dequantize_q5_0(src: &[u8], out: &mut [f32]) {
     for (block, y) in src.chunks_exact(22).zip(out.chunks_exact_mut(32)) {
@@ -485,6 +522,8 @@ pub fn dequantize_into(dtype: rllm_core::dtype::DType, src: &[u8], out: &mut [f3
         DType::Q8_0 => dequantize_q8_0(src, out),
         DType::Q4_0 => dequantize_q4_0(src, out),
         DType::Q5_0 => dequantize_q5_0(src, out),
+        DType::Q4_1 => dequantize_q4_1(src, out),
+        DType::Q5_1 => dequantize_q5_1(src, out),
         DType::Q4_K => dequantize_q4_k(src, out),
         DType::Q5_K => dequantize_q5_k(src, out),
         DType::Q6_K => dequantize_q6_k(src, out),

@@ -29,6 +29,9 @@ pub struct Q8Activations {
     pub qs: Vec<i8>,
     /// Per-block sum of the quantized values (used to fold Q4_0's `-8` offset).
     pub sums: Vec<i32>,
+    /// With the sums: `[d, d·sum]` per block (the scale of the `Q4_1` / `Q5_1` products
+    /// and of their offsets), interleaved.
+    pub dsum: Vec<f32>,
 }
 
 /// Quantizes `x` (length a multiple of 32) like llama.cpp's `quantize_row_q8_0`.
@@ -43,6 +46,7 @@ pub fn quantize_activations_impl(x: &[f32], with_sums: bool) -> Q8Activations {
     let nb = x.len() / QK;
     let mut d = Vec::with_capacity(nb);
     let mut sums = Vec::with_capacity(nb);
+    let mut dsum = Vec::with_capacity(if with_sums { 2 * nb } else { 0 });
     let mut qs = vec![0i8; x.len()];
     for (block, out) in x.chunks_exact(QK).zip(qs.chunks_exact_mut(QK)) {
         let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -51,12 +55,15 @@ pub fn quantize_activations_impl(x: &[f32], with_sums: bool) -> Q8Activations {
         for (o, v) in out.iter_mut().zip(block) {
             *o = (v * inv).round() as i8;
         }
-        d.push(f16::from_f32(scale).to_f32());
+        let dq = f16::from_f32(scale).to_f32();
+        d.push(dq);
         if with_sums {
-            sums.push(out.iter().map(|&v| v as i32).sum());
+            let s: i32 = out.iter().map(|&v| v as i32).sum();
+            sums.push(s);
+            dsum.extend_from_slice(&[dq, dq * s as f32]);
         }
     }
-    Q8Activations { d, qs, sums }
+    Q8Activations { d, qs, sums, dsum }
 }
 
 #[inline]
@@ -416,6 +423,10 @@ pub enum QFormat {
     Q4_0,
     /// `Q5_0` weights, `Q8_0` activations.
     Q5_0,
+    /// `Q4_1` weights, `Q8_0` activations with block sums.
+    Q4_1,
+    /// `Q5_1` weights, `Q8_0` activations with block sums.
+    Q5_1,
     /// `Q4_K` weights, `Q8_K` activations.
     Q4K,
     /// `Q5_K` weights, `Q8_K` activations.
@@ -432,6 +443,8 @@ impl QFormat {
             DType::Q8_0 => Self::Q8_0,
             DType::Q4_0 => Self::Q4_0,
             DType::Q5_0 => Self::Q5_0,
+            DType::Q4_1 => Self::Q4_1,
+            DType::Q5_1 => Self::Q5_1,
             DType::Q4_K => Self::Q4K,
             DType::Q5_K => Self::Q5K,
             DType::Q6_K => Self::Q6K,
@@ -445,6 +458,8 @@ impl QFormat {
             Self::Q8_0 => (QK, Q8_0_BYTES),
             Self::Q4_0 => (QK, Q4_0_BYTES),
             Self::Q5_0 => (QK, Q5_0_BYTES),
+            Self::Q4_1 => (QK, super::qx1::Q4_1_BYTES),
+            Self::Q5_1 => (QK, super::qx1::Q5_1_BYTES),
             Self::Q4K => (kdot::QK_K, kdot::Q4_K_BYTES),
             Self::Q5K => (kdot::QK_K, kdot::Q5_K_BYTES),
             Self::Q6K => (kdot::QK_K, kdot::Q6_K_BYTES),
@@ -464,8 +479,12 @@ impl Acts {
     fn new(fmt: QFormat, x: &[f32]) -> Self {
         match fmt {
             QFormat::Q4K | QFormat::Q5K | QFormat::Q6K => Acts::K(kdot::quantize_q8_k(x)),
-            // Per-block sums are only used by the Q4_0 four-row kernel.
-            _ => Acts::Q8(quantize_activations_impl(x, fmt == QFormat::Q4_0)),
+            // Per-block sums are used by the Q4_0 four-row kernel and the Q4_1 / Q5_1
+            // offsets.
+            _ => Acts::Q8(quantize_activations_impl(
+                x,
+                matches!(fmt, QFormat::Q4_0 | QFormat::Q4_1 | QFormat::Q5_1),
+            )),
         }
     }
 
@@ -476,6 +495,8 @@ impl Acts {
             (Acts::Q8(a), QFormat::Q8_0) => vec_dot_q8_0_q8(w, a, off, nb),
             (Acts::Q8(a), QFormat::Q4_0) => vec_dot_q4_0_q8(w, a, off, nb),
             (Acts::Q8(a), QFormat::Q5_0) => vec_dot_q5_0_q8(w, a, off, nb),
+            (Acts::Q8(a), QFormat::Q4_1) => super::qx1::dot_rows::<1, false>(w, a, [off], nb)[0],
+            (Acts::Q8(a), QFormat::Q5_1) => super::qx1::dot_rows::<1, true>(w, a, [off], nb)[0],
             (Acts::K(a), QFormat::Q4K) => kdot::vec_dot_q4_k_q8_k(w, a, off, nb),
             (Acts::K(a), QFormat::Q5K) => kdot::vec_dot_q5_k_q8_k(w, a, off, nb),
             (Acts::K(a), QFormat::Q6K) => kdot::vec_dot_q6_k_q8_k(w, a, off, nb),
@@ -491,6 +512,8 @@ impl Acts {
         match (self, fmt) {
             (Acts::Q8(a), QFormat::Q8_0) => dot_q8_0_rows(w, a, offs, nb),
             (Acts::Q8(a), QFormat::Q4_0) => dot_q4_0_rows(w, a, offs, nb),
+            (Acts::Q8(a), QFormat::Q4_1) => super::qx1::dot_rows::<R, false>(w, a, offs, nb),
+            (Acts::Q8(a), QFormat::Q5_1) => super::qx1::dot_rows::<R, true>(w, a, offs, nb),
             (Acts::K(a), QFormat::Q4K) => kdot::dot_q4_k_rows(w, a, offs, nb),
             (Acts::K(a), QFormat::Q5K) => kdot::dot_q5_k_rows(w, a, offs, nb),
             (Acts::K(a), QFormat::Q6K) => kdot::dot_q6_k_rows(w, a, offs, nb),
@@ -582,6 +605,15 @@ pub fn linear_quantized(fmt: QFormat, weight: &[u8], x: &[f32], out: &mut [f32],
     debug_assert_eq!(x.len(), m * k);
     // Q8_0 with i8mm: SMMLA (2x2 tiles of 8-deep int8 products) on interleaved row pairs.
     if fmt == QFormat::Q8_0 && super::repack::gemm_q8_0_i8mm(weight, x, out, m, n, k).is_some() {
+        return;
+    }
+    // Q4_1 / Q5_1 with i8mm: SMMLA on pairs of weight rows unpacked on the fly.
+    let type1 = match fmt {
+        QFormat::Q4_1 => super::qx1::gemm_i8mm::<false>(weight, x, out, m, n, k),
+        QFormat::Q5_1 => super::qx1::gemm_i8mm::<true>(weight, x, out, m, n, k),
+        _ => None,
+    };
+    if type1.is_some() {
         return;
     }
     // K-quants with i8mm: SMMLA on pairs of weight rows unpacked on the fly.

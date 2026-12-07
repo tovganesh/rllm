@@ -24,6 +24,12 @@ pub enum DType {
     Q8_0,
     /// 5-bit block quantization (32 elements in 22 bytes: f16 scale, 32 high bits, 16 bytes of nibbles).
     Q5_0,
+    /// 4-bit block quantization with an offset (32 elements in 20 bytes: f16 scale `d`,
+    /// f16 offset `m`, 16 bytes of nibbles; value `d·q + m`).
+    Q4_1,
+    /// 5-bit block quantization with an offset (32 elements in 24 bytes: f16 `d`, f16 `m`,
+    /// 32 high bits, 16 bytes of nibbles; value `d·q + m`).
+    Q5_1,
     /// 5-bit K-quant (256-element super-blocks of 176 bytes: `Q4_K`'s scales, 32 bytes
     /// of fifth bits, 128 bytes of nibbles).
     Q5_K,
@@ -66,6 +72,8 @@ impl DType {
             DType::Q4_K => 0,
             DType::Q8_0
             | DType::Q5_0
+            | DType::Q4_1
+            | DType::Q5_1
             | DType::Q5_K
             | DType::Q6_K
             | DType::Q4_0x4
@@ -84,6 +92,8 @@ impl DType {
                 | DType::Q4_K
                 | DType::Q8_0
                 | DType::Q5_0
+                | DType::Q4_1
+                | DType::Q5_1
                 | DType::Q5_K
                 | DType::Q6_K
                 | DType::Q4_0x4
@@ -99,6 +109,8 @@ impl DType {
         match self {
             DType::Q4_0 | DType::Q4_0x4 | DType::Q4_0x8 => Some((32, 18)),
             DType::Q5_0 => Some((32, 22)),
+            DType::Q4_1 => Some((32, 20)),
+            DType::Q5_1 => Some((32, 24)),
             DType::Q6_K | DType::Q6_Kx8 => Some((256, 210)),
             DType::Q4_Kx8 => Some((256, 148)),
             DType::Q4_K => Some((256, 144)),
@@ -132,6 +144,8 @@ impl std::fmt::Display for DType {
             DType::Q5_K => write!(f, "q5_k"),
             DType::Q8_0 => write!(f, "q8_0"),
             DType::Q5_0 => write!(f, "q5_0"),
+            DType::Q4_1 => write!(f, "q4_1"),
+            DType::Q5_1 => write!(f, "q5_1"),
             DType::Q6_K => write!(f, "q6_k"),
             DType::Q4_0x4 => write!(f, "q4_0x4"),
             DType::Q8_0x8 => write!(f, "q8_0x8"),

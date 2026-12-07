@@ -18,6 +18,8 @@ using namespace metal;
 
 struct block_q8_0 { half d; char  qs[32]; };
 struct block_q4_0 { half d; uchar qs[16]; };
+struct block_q4_1 { half d; half m; uchar qs[16]; };                  // 20 bytes
+struct block_q5_1 { half d; half m; ushort qh[2]; uchar qs[16]; };    // 24 bytes
 struct block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };   // 256 values
 struct block_q5_K { half d; half dmin; uchar scales[12]; uchar qh[32]; uchar qs[128]; };  // 256 values
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };  // 256 values
@@ -26,6 +28,8 @@ struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };  //
 struct WF32 {};
 struct WQ8 {};
 struct WQ4 {};
+struct WQ41 {};
+struct WQ51 {};
 struct WF16 {};
 struct WQ4K {};
 struct WQ5K {};
@@ -70,6 +74,38 @@ inline void load8(device const uchar* w, uint row, uint k, uint ib, uint q, thre
         const ushort c = p[j];
         out[2 * j] = d1 * float(c & mask0) + md;
         out[2 * j + 1] = d2 * float(c & mask1) + md;
+    }
+}
+
+// Q4_1 / Q5_1: value d*q + m. Four nibbles per word (Q5_1 ORs in its fifth bits, bit v
+// of qh for value v of the block) and one uchar4 conversion. Q4_1 blocks are 20 bytes,
+// so only 4-byte loads are aligned; Q5_1 blocks are 24 bytes with qs at 8.
+inline uint q51_qh(device const block_q5_1* b) { return uint(b->qh[0]) | (uint(b->qh[1]) << 16); }
+// Bits 0..3 of h as the lowest bit of bytes 0..3.
+// (h * 0x00204081 places copies of h at bits 0, 7, 14 and 21: no overlaps, no carries.)
+inline uint spread4(uint h) { return ((h & 0xFu) * 0x00204081u) & 0x01010101u; }
+inline void load8(device const uchar* w, uint row, uint k, uint ib, uint q, thread float* out, WQ41) {
+    device const block_q4_1* b = (device const block_q4_1*)w + (ulong)row * (k / 32) + ib;
+    device const uint* p = (device const uint*)(b->qs + (q % 2) * 8);
+    const float d = float(b->d), mn = float(b->m);
+    const uint sh = q < 2 ? 0 : 4;
+    const float4 a = float4(as_type<uchar4>((p[0] >> sh) & 0x0F0F0F0Fu));
+    const float4 c = float4(as_type<uchar4>((p[1] >> sh) & 0x0F0F0F0Fu));
+    for (uint t = 0; t < 4; ++t) {
+        out[t] = d * a[t] + mn;
+        out[4 + t] = d * c[t] + mn;
+    }
+}
+inline void load8(device const uchar* w, uint row, uint k, uint ib, uint q, thread float* out, WQ51) {
+    device const block_q5_1* b = (device const block_q5_1*)w + (ulong)row * (k / 32) + ib;
+    const uint2 v = *(device const uint2*)(b->qs + (q % 2) * 8);
+    const float d = float(b->d), mn = float(b->m);
+    const uint sh = q < 2 ? 0 : 4, hb = q51_qh(b) >> (8 * q);
+    const float4 a = float4(as_type<uchar4>(((v.x >> sh) & 0x0F0F0F0Fu) | (spread4(hb) << 4)));
+    const float4 c = float4(as_type<uchar4>(((v.y >> sh) & 0x0F0F0F0Fu) | (spread4(hb >> 4) << 4)));
+    for (uint t = 0; t < 4; ++t) {
+        out[t] = d * a[t] + mn;
+        out[4 + t] = d * c[t] + mn;
     }
 }
 
@@ -143,6 +179,28 @@ inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thr
         const ushort c = qs[i];
         out[2 * i] = d1 * float(c & mask0) + md;
         out[2 * i + 1] = d2 * float(c & mask1) + md;
+    }
+}
+inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thread float* out, WQ41) {
+    device const block_q4_1* b = (device const block_q4_1*)w + (ulong)row * (k / 32) + ib;
+    device const uint* p = (device const uint*)b->qs;
+    const float d = float(b->d), mn = float(b->m);
+    const uint sh = h * 4;
+    for (uint t = 0; t < 4; ++t) {
+        const float4 a = float4(as_type<uchar4>((p[t] >> sh) & 0x0F0F0F0Fu));
+        for (uint u = 0; u < 4; ++u) out[4 * t + u] = d * a[u] + mn;
+    }
+}
+inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thread float* out, WQ51) {
+    device const block_q5_1* b = (device const block_q5_1*)w + (ulong)row * (k / 32) + ib;
+    device const uint2* p = (device const uint2*)b->qs;
+    const uint2 v0 = p[0], v1 = p[1];
+    const uint v[4] = {v0.x, v0.y, v1.x, v1.y};
+    const float d = float(b->d), mn = float(b->m);
+    const uint sh = h * 4, hb = q51_qh(b) >> (16 * h);
+    for (uint t = 0; t < 4; ++t) {
+        const float4 a = float4(as_type<uchar4>(((v[t] >> sh) & 0x0F0F0F0Fu) | (spread4(hb >> (4 * t)) << 4)));
+        for (uint u = 0; u < 4; ++u) out[4 * t + u] = d * a[u] + mn;
     }
 }
 inline void load16(device const uchar* w, uint row, uint k, uint ib, uint h, thread float* out, WQ4K) {
@@ -316,6 +374,65 @@ kernel void mv_q4_0(LINEAR_ARGS, uint tg [[threadgroup_position_in_grid]],
         }
     }
 }
+
+// ── Q4_1 / Q5_1 matrix-vector: mv_q4_0's layout (two lanes per block, 16 blocks per
+// simdgroup step); the offset m is applied once per block as m * sum(x), and Q5_1 adds
+// 16 * x for every set fifth bit.
+template <typename B>
+kernel void mv_q41(LINEAR_ARGS, uint tg [[threadgroup_position_in_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr bool Q5 = is_same<B, block_q5_1>::value;
+    const uint nb = k / 32;
+    const uint row0 = (tg * 2 + sg) * 4;
+    const uint ix = lane / 2, il = (lane % 2) * 8;
+    device const B* wb = (device const B*)w;
+    for (uint mi = 0; mi < m; ++mi) {
+        device const float* xr = x + (ulong)mi * k;
+        float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint ib = ix; ib < nb; ib += 16) {
+            float xl[8], xh[8];
+            device const float4* pl = (device const float4*)(xr + ib * 32 + il);
+            device const float4* ph = (device const float4*)(xr + ib * 32 + 16 + il);
+            const float4 l0 = pl[0], l1 = pl[1], h0 = ph[0], h1 = ph[1];
+            for (uint j = 0; j < 4; ++j) { xl[j] = l0[j]; xl[4 + j] = l1[j]; xh[j] = h0[j]; xh[4 + j] = h1[j]; }
+            const float sumy = (l0[0] + l0[1] + l0[2] + l0[3]) + (l1[0] + l1[1] + l1[2] + l1[3])
+                             + (h0[0] + h0[1] + h0[2] + h0[3]) + (h1[0] + h1[1] + h1[2] + h1[3]);
+            for (uint r = 0; r < 4; ++r) {
+                const uint row = row0 + r;
+                if (row >= n) break;
+                device const B* b = wb + (ulong)row * nb + ib;
+                device const ushort* q = (device const ushort*)(b->qs + il);
+                float acc = 0.0f;
+                // Fifth bits of values il..il+8 (low nibbles) and 16+il.. (high), as 16s.
+                uint hl = 0, hh = 0;
+                if (Q5) {
+                    const uint hq = uint(((device const ushort*)b)[2]) | (uint(((device const ushort*)b)[3]) << 16);
+                    hl = (hq >> il) << 4;
+                    hh = (hq >> (16 + il)) << 4;
+                }
+                for (uint j = 0; j < 4; ++j) {
+                    const uint v = q[j];
+                    acc += float((v & 0x000F) | ((hl >> (2 * j)) & 16)) * xl[2 * j]
+                         + float(((v >> 8) & 0x000F) | ((hl >> (2 * j + 1)) & 16)) * xl[2 * j + 1]
+                         + float(((v >> 4) & 0x000F) | ((hh >> (2 * j)) & 16)) * xh[2 * j]
+                         + float((v >> 12) | ((hh >> (2 * j + 1)) & 16)) * xh[2 * j + 1];
+                }
+                sums[r] += float(b->d) * acc + float(b->m) * sumy;
+            }
+        }
+        for (uint r = 0; r < 4; ++r) {
+            const float t = simd_sum(sums[r]);
+            const uint row = row0 + r;
+            if (lane == 0 && row < n) {
+                device float* o = y + (ulong)mi * ldy + row;
+                *o = accumulate ? *o + t : t;
+            }
+        }
+    }
+}
+typedef decltype(mv_q41<block_q4_1>) mv_q41_t;
+template [[host_name("mv_q4_1")]] kernel mv_q41_t mv_q41<block_q4_1>;
+template [[host_name("mv_q5_1")]] kernel mv_q41_t mv_q41<block_q5_1>;
 
 // ── K-quant matrix-vector (ported from llama.cpp's kernel_mul_mv_q4_K/q6_K_f32, MIT) ──
 // 2 simdgroups x 2 weight rows per threadgroup (`MVK_ROWS`; keep in sync with
@@ -679,7 +796,8 @@ struct MvmQ4 {
     enum { b1 = 8 };   // float2 offset of b1 within a block of activations
     static short a_off(short fn) { return 1 + fn; }
     static short b_off(short fm) { return 2 * fm; }
-    static quants load(device const ushort* qs) { return ushort2(qs[0], qs[1]); }
+    enum { has_min = 0 };
+    static quants load(device const ushort* qs, short) { return ushort2(qs[0], qs[1]); }
     static quants prep(quants q) { return q; }
     static float2 prep_b1(float2 v) { return v * (1.0f / 16); }
     static bool b1_step(short s) { return s % 2 != 0; }
@@ -699,7 +817,8 @@ struct MvmQ8 {
     enum { b1 = 2 };
     static short a_off(short fn) { return 1 + 2 * fn; }
     static short b_off(short fm) { return 8 * (fm / 2) + 2 * (fm % 2); }
-    static quants load(device const ushort* qs) { return ushort4(qs[0], qs[1], qs[2], qs[3]); }
+    enum { has_min = 0 };
+    static quants load(device const ushort* qs, short) { return ushort4(qs[0], qs[1], qs[2], qs[3]); }
     static quants prep(quants q) { return q ^ ushort4(0x8080); }
     static float2 prep_b1(float2 v) { return v; }
     static bool b1_step(short s) { return s >= 2; }
@@ -708,6 +827,53 @@ struct MvmQ8 {
         const ushort2 w = s < 2 ? q.xy : q.zw;
         const ushort2 qq = s % 2 == 0 ? w : w >> 8;
         return mvm_1024_plus(qq & ushort2(0x00FF)) - half2(1024.0h + 128.0h);
+    }
+};
+
+// Q4_1: Q4_0's layout after the extra f16 `m`, unsigned nibbles (no -8 bias). The
+// offset is applied per block as m * sum(x), the sums coming from one extra MMA of a
+// constant fragment (1, or 16 for the pre-divided b1 steps) with the activations.
+struct MvmQ41 {
+    typedef block_q4_1 block;
+    typedef ushort2 quants;
+    enum { b1 = 8, has_min = 1 };
+    static short a_off(short fn) { return 2 + fn; }
+    static short b_off(short fm) { return 2 * fm; }
+    static quants load(device const ushort* qs, short) { return ushort2(qs[0], qs[1]); }
+    static quants prep(quants q) { return q; }
+    static float2 prep_b1(float2 v) { return v * (1.0f / 16); }
+    static bool b1_step(short s) { return s % 2 != 0; }
+    static bool y_step(short s) { return s >= 2; }
+    static half2 frag(quants q, short s) {
+        const ushort2 qq = s < 2 ? q : q >> 8;
+        return mvm_1024_plus(qq & ushort2(s % 2 == 0 ? 0x000F : 0x00F0)) - half2(1024.0h);
+    }
+};
+// Q5_1: as Q4_1 with the fifth bits of the lane's bytes 2fn .. 2fn + 3 (low nibbles in
+// bits 0-3 of `h`, high nibbles in bits 4-7), ORed in as 16 (or 256 for high nibbles).
+struct MvmQ51q { ushort2 q; ushort h; };
+struct MvmQ51 {
+    typedef block_q5_1 block;
+    typedef MvmQ51q quants;
+    enum { b1 = 8, has_min = 1 };
+    static short a_off(short fn) { return 4 + fn; }
+    static short b_off(short fm) { return 2 * fm; }
+    static quants load(device const ushort* qs, short fn) {
+        device const ushort* blk = qs - a_off(fn);
+        const uint hq = uint(blk[2]) | (uint(blk[3]) << 16);
+        return {ushort2(qs[0], qs[1]), ushort(((hq >> (2 * fn)) & 0xF) | (((hq >> (16 + 2 * fn)) & 0xF) << 4))};
+    }
+    static quants prep(quants q) { return q; }
+    static float2 prep_b1(float2 v) { return v * (1.0f / 16); }
+    static bool b1_step(short s) { return s % 2 != 0; }
+    static bool y_step(short s) { return s >= 2; }
+    static half2 frag(quants q, short s) {
+        const ushort2 qq = s < 2 ? q.q : q.q >> 8;
+        const short o = s >= 2 ? 1 : 0;
+        const ushort bits = s % 2 == 0 ? (q.h & 0xF) : (q.h >> 4);
+        const ushort2 hb = ushort2((bits >> o) & 1, (bits >> (o + 2)) & 1);
+        return s % 2 == 0 ? mvm_1024_plus((qq & ushort2(0x000F)) | (hb << 4)) - half2(1024.0h)
+                          : mvm_1024_plus((qq & ushort2(0x00F0)) | (hb << 8)) - half2(1024.0h);
     }
 };
 
@@ -758,13 +924,14 @@ kernel void mvm(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
     for (short rt = 0; rt < RT; ++rt)
         for (short t = 0; t < NT; ++t) acc[rt][t][0] = acc[rt][t][1] = 0.0f;
     typename Q::quants q[NT];
-    float d[NT];
+    float d[NT], mn[NT];
     float2 b0[RT][2], b1[RT][2];
     const uint ib0 = min((uint)sg, nb - 1);
     for (short t = 0; t < NT; ++t) {
         device const ushort* qs = xq[t] + ib0 * us_blk;
-        q[t] = Q::load(qs);
+        q[t] = Q::load(qs, fn);
         d[t] = float(as_type<half>(*(qs - Q::a_off(fn))));
+        mn[t] = Q::has_min ? float(as_type<half>(*(qs - Q::a_off(fn) + 1))) : 0.0f;
     }
     for (short rt = 0; rt < RT; ++rt)
         for (short e = 0; e < 2; ++e) {
@@ -773,11 +940,12 @@ kernel void mvm(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
         }
     for (uint ib = sg; ib < nb; ib += NSG) {
         typename Q::quants qc[NT];
-        float dc[NT];
+        float dc[NT], mc[NT];
         float2 b0c[RT][2], b1c[RT][2];
         for (short t = 0; t < NT; ++t) {
             qc[t] = Q::prep(q[t]);
             dc[t] = d[t];
+            mc[t] = mn[t];
         }
         for (short rt = 0; rt < RT; ++rt)
             for (short e = 0; e < 2; ++e) {
@@ -787,17 +955,20 @@ kernel void mvm(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
         const uint ibn = min(ib + NSG, nb - 1);
         for (short t = 0; t < NT; ++t) {
             device const ushort* qs = xq[t] + ibn * us_blk;
-            q[t] = Q::load(qs);
+            q[t] = Q::load(qs, fn);
             d[t] = float(as_type<half>(*(qs - Q::a_off(fn))));
+            mn[t] = Q::has_min ? float(as_type<half>(*(qs - Q::a_off(fn) + 1))) : 0.0f;
         }
         for (short rt = 0; rt < RT; ++rt)
             for (short e = 0; e < 2; ++e) {
                 b0[rt][e] = yp[rt][e][ibn * 16];
                 b1[rt][e] = yp[rt][e][ibn * 16 + Q::b1];
             }
-        simdgroup_float8x8 mp[RT][NT];
-        for (short rt = 0; rt < RT; ++rt)
+        simdgroup_float8x8 mp[RT][NT], ms[RT];
+        for (short rt = 0; rt < RT; ++rt) {
+            ms[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
             for (short t = 0; t < NT; ++t) mp[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
         for (short s = 0; s < 4; ++s) {
             simdgroup_float8x8 mb[RT];
             for (short rt = 0; rt < RT; ++rt) {
@@ -805,6 +976,11 @@ kernel void mvm(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
                 const float2 v1 = Q::b1_step(s) ? b1c[rt][1] : b0c[rt][1];
                 mb[rt].thread_elements()[0] = Q::y_step(s) ? v0.y : v0.x;
                 mb[rt].thread_elements()[1] = Q::y_step(s) ? v1.y : v1.x;
+                if (Q::has_min) {
+                    // Column sums of the activations (b1 steps were divided by 16).
+                    const simdgroup_half8x8 c = make_filled_simdgroup_matrix<half, 8>(Q::b1_step(s) ? 16.0h : 1.0h);
+                    simdgroup_multiply_accumulate(ms[rt], c, mb[rt], ms[rt]);
+                }
             }
             for (short t = 0; t < NT; ++t) {
                 const half2 h = Q::frag(qc[t], s);
@@ -818,6 +994,10 @@ kernel void mvm(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
             for (short rt = 0; rt < RT; ++rt) {
                 acc[rt][t][0] = fma(dc[t], mp[rt][t].thread_elements()[0], acc[rt][t][0]);
                 acc[rt][t][1] = fma(dc[t], mp[rt][t].thread_elements()[1], acc[rt][t][1]);
+                if (Q::has_min) {
+                    acc[rt][t][0] = fma(mc[t], ms[rt].thread_elements()[0], acc[rt][t][0]);
+                    acc[rt][t][1] = fma(mc[t], ms[rt].thread_elements()[1], acc[rt][t][1]);
+                }
             }
     }
     mvm_store<NT, RT, NSG>(acc, red, y, n, m, accumulate, ldy, i01, i11, lane, sg);
@@ -828,6 +1008,8 @@ kernel void mvm(LINEAR_ARGS, uint2 tgp [[threadgroup_position_in_grid]],
 typedef decltype(mvm<2, 1, 8, MvmQ4>) mvm_t;
 template [[host_name("mvm_q4_0")]] kernel mvm_t mvm<2, 1, 8, MvmQ4>;
 template [[host_name("mvm_q8_0")]] kernel mvm_t mvm<1, 1, 16, MvmQ8>;
+template [[host_name("mvm_q4_1")]] kernel mvm_t mvm<2, 1, 8, MvmQ41>;
+template [[host_name("mvm_q5_1")]] kernel mvm_t mvm<2, 1, 8, MvmQ51>;
 
 // ── few-row MMA GEMM for K-quants (2-8 activation rows) ──
 // Same scheme as `mvm`: one 64-weight unit per simdgroup step, quants as exact halves,
@@ -1165,6 +1347,8 @@ typedef decltype(mms<WQ8, 1, 2, 2, 1>) mms_t;
 #define MMS_ALL(TAG, SUF) MMS(TAG, SUF, 1) MMS(TAG, SUF, 2) MMSR(TAG, SUF, 2, 2) MMSR(TAG, SUF, 3, 2)
 MMS_ALL(WQ8, "q8_0")
 MMS_ALL(WQ4, "q4_0")
+MMS_ALL(WQ41, "q4_1")
+MMS_ALL(WQ51, "q5_1")
 MMS_ALL(WF16, "f16")
 MMS_ALL(WQ4K, "q4_k")
 MMS_ALL(WQ5K, "q5_k")
@@ -1337,6 +1521,8 @@ kernel void NAME(LINEAR_ARGS, uint2 tg [[threadgroup_position_in_grid]], \
 
 MMH_KERNEL(mm_q8_0, WQ8, false)
 MMH_KERNEL(mm_q4_0, WQ4, false)
+MMH_KERNEL(mm_q4_1, WQ41, false)
+MMH_KERNEL(mm_q5_1, WQ51, false)
 MMH_KERNEL(mm_f16, WF16, false)
 MMH_KERNEL(mm_q4_k, WQ4K, false)
 MMH_KERNEL(mm_q5_k, WQ5K, false)
@@ -1480,6 +1666,8 @@ kernel void NAME(LINEAR_ARGS, uint3 tg [[threadgroup_position_in_grid]], uint3 n
     MML_KERNEL(mmlg_##SUF, TAG, 2, true) MML_KERNEL(mmlg1_##SUF, TAG, 1, true)
 MML_ALL(WQ8, q8_0)
 MML_ALL(WQ4, q4_0)
+MML_ALL(WQ41, q4_1)
+MML_ALL(WQ51, q5_1)
 MML_ALL(WF16, f16)
 MML_ALL(WQ4K, q4_k)
 MML_ALL(WQ5K, q5_k)
@@ -1598,6 +1786,8 @@ typedef decltype(mmh<WQ8, 2>) mmh_t;
     template [[host_name("mmh1_" #SUF)]] kernel mmh_t mmh<TAG, 1>;
 MMH_ALL(WQ8, q8_0)
 MMH_ALL(WQ4, q4_0)
+MMH_ALL(WQ41, q4_1)
+MMH_ALL(WQ51, q5_1)
 MMH_ALL(WF16, f16)
 MMH_ALL(WQ4K, q4_k)
 MMH_ALL(WQ5K, q5_k)
@@ -1625,6 +1815,8 @@ kernel void NAME(device const uchar* table [[buffer(0)]], device const uint* ids
 EMBED_KERNEL(embed_f32, WF32)
 EMBED_KERNEL(embed_q8_0, WQ8)
 EMBED_KERNEL(embed_q4_0, WQ4)
+EMBED_KERNEL(embed_q4_1, WQ41)
+EMBED_KERNEL(embed_q5_1, WQ51)
 EMBED_KERNEL(embed_f16, WF16)
 EMBED_KERNEL(embed_q4_k, WQ4K)
 EMBED_KERNEL(embed_q5_k, WQ5K)
