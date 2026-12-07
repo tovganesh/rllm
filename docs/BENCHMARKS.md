@@ -122,6 +122,36 @@ Q5_K weights run natively since PR #45; before, the loader converted them to Q8_
 
 Against the previous Q8_0 conversion (same file, interleaved runs, default threads): decode +24% on Metal (79 -> 98 tok/s) and +26% on CPU (74 -> 94 tok/s). Metal prompts are -3% at 128-512 tokens (+1% at 16). CPU prompts are -3% at 512 tokens but -29% at 128 and -37% at 64: Q8_0 batches use i8mm `SMMLA`, the K-quants use `SDOT` (the same gap Q4_K_M has). Perplexity of SmolLM2-135M Q5_K_M (where only `ffn_down` is Q5_K; 576-wide rows fall back to Q5_1, still converted to Q8_0): CPU -0.04% vs llama.cpp (-0.05% before), Metal +0.17% (+0.22% before).
 
+### Native Q4_1 / Q5_1 (Llama-3.2-1B, Apple M4)
+
+Since PR #47, Q4_1 and Q5_1 weights (value `d·q + m`) stay as stored; before, the loader requantized them to Q8_0. Q5_1 is what Q5_K_M files use for rows that are not whole 256-value super-blocks (SmolLM2's and Qwen2.5-0.5B's 576- and 896-wide layers). The weights are 37% (Q4_1) and 28% (Q5_1) smaller than the Q8_0 copies, and the conversion error is gone. `Llama-3.2-1B-Instruct-Q4_1.requant` / `Q5_1.requant` were made from the Q8_0 file with `llama-quantize --allow-requantize`.
+
+- **CPU** (`ops/qx1.rs`): activations are quantized to Q8 with block sums, so the offset costs one multiply-add per block: `d_a·(d_w·Σq·a + m_w·Σa)`. Decode uses a two-block SDOT kernel that scales by `[d_w, m_w]·[d_a, d_a·Σa]` in one multiply. Q5_1's fifth bits are spread with one `TBL` and a bit test; llama.cpp's 256-entry table was 5% slower. Batches use i8mm `SMMLA`. Each 4-row weight group is unpacked once per task into a thread-local buffer, and the offset is added per tile from packed `d·Σa` lanes. On x86_64 with AVX2 the weights are requantized to Q8_0 tiles, as before.
+- **Metal:**
+  - `mv_q4_1` / `mv_q5_1` follow `mv_q4_0`'s layout.
+  - `mvm` (2–8 rows) gets the per-block activation sums from one extra MMA of a constant fragment (1, or 16 for the pre-divided high-nibble steps) with the activations.
+  - The GEMM tiles and the embedding read the weights through `load8` / `load16`. These unpack four values per word with one `uchar4` conversion and spread Q5_1's bits with a multiply (`h · 0x00204081`).
+
+Interleaved A/B against the Q8_0 conversion (default threads):
+
+| | Q4_1 | Q5_1 |
+| --- | ---: | ---: |
+| CPU decode | 71–74 → 99–102 (+38%) | 73–75 → 86–88 (+17%) |
+| CPU pp16 / pp64 / pp128 / pp512 | −5% / −9% / −8% / −3% | −13% / −10% / −10% / −1% |
+| Metal decode | 79 → 108 (+36%) | 79 → 95 (+20%) |
+| Metal pp8 / pp128 / pp512 | +30% / 0% / 0% | +21% / −1% / −1% |
+
+Against llama.cpp (`bench_vs_llamacpp.py`): CPU decode 1.30x (Q4_1) and 1.32x (Q5_1), pp128 1.32x / 1.25x, pp512 1.08x / 1.12x. Metal decode 0.99x / 1.03x, prompts 0.95–0.96x (Q4_1) and 1.02–1.03x (Q5_1). Before this PR, Metal decode was 0.73x / 0.85x.
+
+The CPU prompt cost comes from the i8mm tile. Unlike Q8_0's, it adds the offset per block (two more multiply-adds per tile and block) and unpacks the nibbles. On SmolLM2-135M, which is compute-bound, the extra work also shows in decode: Q5_K_M (mostly Q5_1) is 6% slower than the Q8_0 conversion (415 → 390 tok/s) and Q5_1 5%; Q4_1 is 3% faster. Perplexity on SmolLM2-135M (128-token chunks of the README and architecture notes):
+
+| | llama.cpp | rllm CPU before → after | rllm Metal before → after |
+| --- | ---: | ---: | ---: |
+| Q4_1 | 63.163 | 63.477 (+0.50%) → 63.159 (−0.01%) | 63.369 (+0.33%) → 63.104 (−0.09%) |
+| Q5_1 | 54.238 | 54.213 (−0.05%) → 54.241 (+0.01%) | 54.215 (−0.04%) → 54.196 (−0.08%) |
+
+Tests: the CPU kernels (decode, multi-row and i8mm) against a scalar reference on random blocks (every bit pattern), a backend `linear` test through `pack_weight` (the x86 requantization included) against a dense reference, and Metal against the CPU for Q4_1 and Q5_1 models, including 2–32-token batches against token-by-token decode. All 16 mutations of the offsets, fifth bits, scale lanes and operand order failed the tests.
+
 ### K-quant prompts on i8mm (Llama-3.2-1B, Apple M4 CPU)
 
 Since PR #46, CPU batches of Q4_K / Q5_K / Q6_K weights use i8mm `SMMLA` (`ops/kmm.rs`) instead of per-row `SDOT` (2–31 rows) or dequantize + Accelerate (32+ rows). Activations are quantized to `Q8_K` and packed in row pairs (16-byte loads are the 2×8 left operand). Two weight rows are unpacked per tile (nibbles, Q5_K fifth bits, Q6_K high bits and `-32`) and interleaved with 64-bit zips, so the weight needs no second copy. Each 2×2 tile of sub-block sums is scaled by both rows' sub-block scales in int32 (one `TBL` builds the scale vector), and the Q4_K / Q5_K mins are applied once per super-block from the activations' per-32 sums. Micro-benchmark (`kmm::bench::kmm_bench`, 2048×2048 + 8192×2048 + 2048×8192, all cores): 1.1–1.7x faster than `SDOT` at 2–16 rows, 2.7–3x at 32–256. It beats dequantize + Accelerate up to ~256 rows on all 10 cores, but only up to ~100 rows with `--threads 4`, so the batch limit is 28 rows per GEMM thread.

@@ -19,8 +19,7 @@
 //! | GGUF type | Handling |
 //! | :--- | :--- |
 //! | `F32` | used directly |
-//! | `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K` | kept as stored for linear layers and the embedding table (native integer kernels) |
-//! | `Q4_1`, `Q5_1` | converted to `Q8_0` at load (F32 with `requantize_to_q8_0: false`) |
+//! | `Q8_0`, `Q4_0`, `Q5_0`, `Q4_1`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K` | kept as stored for linear layers and the embedding table (native integer kernels) |
 //! | `F16` | kept as F16 for linear / embedding weights (norms become F32) |
 //! | `BF16` | converted to F32 at load |
 //!
@@ -56,10 +55,10 @@ pub struct LoadOptions {
     /// Cap on the context window (and RoPE table size). Defaults to the model's
     /// `context_length`.
     pub max_context: Option<usize>,
-    /// Convert linear weights stored in formats without a native kernel (Q4_1, Q5_1,
-    /// Q5_K) to Q8_0 at load instead of F32. Q8_0 uses ~8.5 bits per
-    /// weight versus 32 for F32 and runs on the integer decode kernels; its rounding
-    /// error is far below the original 4–6-bit quantization error. Default: true.
+    /// Convert linear weights stored in quantized formats without a native kernel to
+    /// Q8_0 at load instead of F32. Every quantized format the loader reads (Q8_0, Q4_0,
+    /// Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K) now has native kernels, so this only matters
+    /// for formats added later. Default: true.
     pub requantize_to_q8_0: bool,
     /// KV cache storage type: `F16` (default, as in llama.cpp) or `F32`.
     pub kv_dtype: DType,
@@ -359,8 +358,8 @@ impl<B: Backend> LlamaModel<B> {
     }
 }
 
-/// Loads a linear / embedding weight. Formats with native kernels (Q8_0, Q4_0, Q5_0,
-/// Q4_K, Q5_K, Q6_K, and F16 for 2-D weights) stay as stored; F32 and BF16 become F32; other
+/// Loads a linear / embedding weight. Formats with native kernels (Q8_0, Q4_0, Q4_1,
+/// Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, and F16 for 2-D weights) stay as stored; F32 and BF16 become F32; other
 /// quantized formats become Q8_0 (or F32 when `requantize` is off).
 pub(crate) fn load_weight(g: &MappedGguf, name: &str, shape: &[usize], requantize: bool) -> Result<Tensor> {
     let info = g
@@ -429,6 +428,8 @@ fn native_dtype(ty: GgmlType) -> Option<DType> {
         GgmlType::Q8_0 => DType::Q8_0,
         GgmlType::Q4_0 => DType::Q4_0,
         GgmlType::Q5_0 => DType::Q5_0,
+        GgmlType::Q4_1 => DType::Q4_1,
+        GgmlType::Q5_1 => DType::Q5_1,
         GgmlType::Q4_K => DType::Q4_K,
         GgmlType::Q5_K => DType::Q5_K,
         GgmlType::Q6_K => DType::Q6_K,

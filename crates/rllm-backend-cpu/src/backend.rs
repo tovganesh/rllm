@@ -191,7 +191,7 @@ impl Backend for CpuBackend {
         // Largest batch for the i8mm GEMM (see `use_i8mm`); 0 for formats without one.
         let i8mm_rows = match fmt {
             _ if repacked => 192,
-            Some(QFormat::Q8_0) => 192,
+            Some(QFormat::Q8_0 | QFormat::Q4_1 | QFormat::Q5_1) => 192,
             // The integer GEMM scales with the cores it runs on, Accelerate much less:
             // the cut-over is ~32 rows per thread (320 on all 10 cores of an M4, ~100
             // with `--threads 4`).
@@ -257,8 +257,9 @@ impl Backend for CpuBackend {
     /// faster than unpacking 5-bit values on an M4, at 34 instead of 22 bytes per block),
     /// and on x86_64 with AVX2 repacks `Q8_0` / `Q4_0` / `Q4_K` / `Q6_K` matrices with a
     /// multiple of 8 rows into the 8-row tile layouts (see [`crate::ops::tiles`]).
-    /// `Q5_K` has no tile layout: there it is requantized to `Q8_0` and tiled (as the
-    /// loader did before `Q5_K` had kernels); elsewhere it stays native.
+    /// `Q5_K`, `Q4_1` and `Q5_1` have no tile layout: there they are requantized to
+    /// `Q8_0` and tiled (as the loader did before they had kernels); elsewhere they stay
+    /// native.
     fn pack_weight(&self, w: &Tensor) -> Result<Option<Tensor>> {
         let dims = w.dims();
         if dims.len() != 2 || !dims[1].is_multiple_of(32) {
@@ -272,7 +273,14 @@ impl Backend for CpuBackend {
             DType::Q4_0 if cfg!(target_arch = "aarch64") && dims[0].is_multiple_of(4) => {
                 (DType::Q4_0x4, repack_q4_0(bytes()?, dims[0], dims[1]))
             }
-            DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::Q4_K | DType::Q5_K | DType::Q6_K
+            DType::Q8_0
+            | DType::Q4_0
+            | DType::Q5_0
+            | DType::Q4_1
+            | DType::Q5_1
+            | DType::Q4_K
+            | DType::Q5_K
+            | DType::Q6_K
                 if x86_tiles()
                     && dims[0].is_multiple_of(tiles::GROUP)
                     && dims[1].is_multiple_of(w.dtype().block_info().map_or(1, |b| b.0)) =>
@@ -280,6 +288,7 @@ impl Backend for CpuBackend {
                 let (src_dtype, src) = match w.dtype() {
                     DType::Q5_0 => (DType::Q8_0, q5_0_to_q8_0(bytes()?)),
                     DType::Q5_K => (DType::Q8_0, q5_k_to_q8_0(bytes()?)),
+                    DType::Q4_1 | DType::Q5_1 => (DType::Q8_0, requantize_to_q8_0(w.dtype(), bytes()?)?),
                     d => (d, bytes()?.to_vec()),
                 };
                 tiles::pack(src_dtype, &src, dims[0], dims[1])
@@ -607,4 +616,16 @@ fn kv_data(t: &Tensor) -> Result<KvData<'_>> {
             })
         }
     })
+}
+
+/// Dequantizes `src` (row-major `dtype` blocks) and requantizes it to `Q8_0`.
+fn requantize_to_q8_0(dtype: DType, src: &[u8]) -> Result<Vec<u8>> {
+    let (bv, bb) = dtype
+        .block_info()
+        .ok_or_else(|| RllmError::BackendError(format!("{dtype} is not a block format")))?;
+    let mut f = vec![0f32; src.len() / bb * bv];
+    crate::ops::quant::dequantize_into(dtype, src, &mut f)?;
+    let mut out = vec![0u8; DType::Q8_0.storage_bytes(f.len())];
+    crate::ops::quant::quantize_f32_to_q8_0(&f, &mut out);
+    Ok(out)
 }

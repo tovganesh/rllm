@@ -8,6 +8,7 @@ pub mod norm;
 pub mod paged_attn;
 pub mod qdot;
 pub mod quant;
+pub mod qx1;
 pub mod repack;
 pub mod rope;
 pub mod softmax;

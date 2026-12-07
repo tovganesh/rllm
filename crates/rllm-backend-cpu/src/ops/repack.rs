@@ -307,18 +307,22 @@ pub fn gemm_q8_0_i8mm(weight: &[u8], x: &[f32], out: &mut [f32], m: usize, n: us
 
 /// Activations of rows `2p, 2p+1` interleaved in 8-byte chunks per block (the `SMMLA`
 /// left operand), with per-lane scales `[d0, d0, d1, d1] / 16`. An odd last row is
-/// paired with zeros.
+/// paired with zeros. When the activations carry block sums, `sums` holds
+/// `[d0·s0, d0·s0, d1·s1, d1·s1]` per pair and block (for the `Q4_1` / `Q5_1` offsets).
 #[cfg(target_arch = "aarch64")]
-struct PackedPairs {
-    qs: Vec<i8>,
-    scales: Vec<f32>,
+pub(crate) struct PackedPairs {
+    pub(crate) qs: Vec<i8>,
+    pub(crate) scales: Vec<f32>,
+    pub(crate) sums: Vec<f32>,
 }
 
 #[cfg(target_arch = "aarch64")]
-fn pack_pairs(a: &Q8Activations, m: usize, nb: usize) -> PackedPairs {
+pub(crate) fn pack_pairs(a: &Q8Activations, m: usize, nb: usize) -> PackedPairs {
     let pairs = m.div_ceil(2);
+    let with_sums = !a.sums.is_empty();
     let mut qs = vec![0i8; pairs * nb * 64];
     let mut scales = vec![0f32; pairs * nb * 4];
+    let mut sums = vec![0f32; if with_sums { pairs * nb * 4 } else { 0 }];
     for p in 0..pairs {
         for b in 0..nb {
             let o = &mut qs[(p * nb + b) * 64..][..64];
@@ -335,10 +339,15 @@ fn pack_pairs(a: &Q8Activations, m: usize, nb: usize) -> PackedPairs {
                 let d = a.d[row * nb + b] / 16.0;
                 s[2 * h] = d;
                 s[2 * h + 1] = d;
+                if with_sums {
+                    let ds = a.d[row * nb + b] * a.sums[row * nb + b] as f32;
+                    sums[(p * nb + b) * 4 + 2 * h] = ds;
+                    sums[(p * nb + b) * 4 + 2 * h + 1] = ds;
+                }
             }
         }
     }
-    PackedPairs { qs, scales }
+    PackedPairs { qs, scales, sums }
 }
 
 #[cfg(target_arch = "aarch64")]

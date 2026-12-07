@@ -27,6 +27,8 @@ enum WKind {
     F16,
     Q8,
     Q4,
+    Q41,
+    Q51,
     Q4K,
     Q5K,
     Q6K,
@@ -39,6 +41,8 @@ impl WKind {
             WKind::F16 => "f16",
             WKind::Q8 => "q8_0",
             WKind::Q4 => "q4_0",
+            WKind::Q41 => "q4_1",
+            WKind::Q51 => "q5_1",
             WKind::Q4K => "q4_k",
             WKind::Q5K => "q5_k",
             WKind::Q6K => "q6_k",
@@ -169,7 +173,7 @@ const DECODE_CHUNK_MIN: usize = 64;
 fn mv_max_rows(kind: WKind) -> usize {
     match kind {
         WKind::F32 => 8,
-        WKind::Q8 | WKind::Q4 | WKind::Q4K | WKind::Q5K | WKind::Q6K => 1,
+        WKind::Q8 | WKind::Q4 | WKind::Q41 | WKind::Q51 | WKind::Q4K | WKind::Q5K | WKind::Q6K => 1,
         WKind::F16 => 4,
     }
 }
@@ -324,6 +328,8 @@ impl MetalLlama {
             "mv_f32",
             "mv_q8_0",
             "mv_q4_0",
+            "mv_q4_1",
+            "mv_q5_1",
             "mv_f16",
             "mv_q4_k",
             "mv_q5_k",
@@ -331,30 +337,40 @@ impl MetalLlama {
             "mm_f32",
             "mm_q8_0",
             "mm_q4_0",
+            "mm_q4_1",
+            "mm_q5_1",
             "mm_f16",
             "mm_q4_k",
             "mm_q5_k",
             "mm_q6_k",
             "mml_q8_0",
             "mml_q4_0",
+            "mml_q4_1",
+            "mml_q5_1",
             "mml_f16",
             "mml_q4_k",
             "mml_q5_k",
             "mml_q6_k",
             "mml1_q8_0",
             "mml1_q4_0",
+            "mml1_q4_1",
+            "mml1_q5_1",
             "mml1_f16",
             "mml1_q4_k",
             "mml1_q5_k",
             "mml1_q6_k",
             "mmlg_q8_0",
             "mmlg_q4_0",
+            "mmlg_q4_1",
+            "mmlg_q5_1",
             "mmlg_f16",
             "mmlg_q4_k",
             "mmlg_q5_k",
             "mmlg_q6_k",
             "mmlg1_q8_0",
             "mmlg1_q4_0",
+            "mmlg1_q4_1",
+            "mmlg1_q5_1",
             "mmlg1_f16",
             "mmlg1_q4_k",
             "mmlg1_q5_k",
@@ -363,6 +379,8 @@ impl MetalLlama {
             "embed_f32",
             "embed_q8_0",
             "embed_q4_0",
+            "embed_q4_1",
+            "embed_q5_1",
             "embed_f16",
             "embed_q4_k",
             "embed_q5_k",
@@ -379,17 +397,19 @@ impl MetalLlama {
             "split_k_reduce",
             "mvm_q8_0",
             "mvm_q4_0",
+            "mvm_q4_1",
+            "mvm_q5_1",
             "mvm_q4_k",
             "mvm_q5_k",
             "mvm_q6_k",
             "mvs_q8_0",
         ];
-        // No `mv{2,4,8}_q5_k`: quantized weights use `mvm` for 2-8 rows.
+        // No `mv{2,4,8}` for Q4_1 / Q5_1 / Q5_K: quantized weights use `mvm` for 2-8 rows.
         let mv_names: Vec<String> = ["f32", "f16", "q8_0", "q4_0", "q4_k", "q6_k"]
             .iter()
             .flat_map(|f| [2, 4, 8].map(|r| format!("mv{r}_{f}")))
             .chain(
-                ["f16", "q8_0", "q4_0", "q4_k", "q5_k", "q6_k"]
+                ["f16", "q8_0", "q4_0", "q4_1", "q5_1", "q4_k", "q5_k", "q6_k"]
                     .iter()
                     .flat_map(|f| ["mms1", "mms2", "mms2r2", "mms3r2", "mmh", "mmh1"].map(|t| format!("{t}_{f}"))),
             )
@@ -443,6 +463,8 @@ impl MetalLlama {
                 DType::F16 => WKind::F16,
                 DType::Q8_0 => WKind::Q8,
                 DType::Q4_0 => WKind::Q4,
+                DType::Q4_1 => WKind::Q41,
+                DType::Q5_1 => WKind::Q51,
                 DType::Q4_K => WKind::Q4K,
                 DType::Q5_K => WKind::Q5K,
                 DType::Q6_K => WKind::Q6K,

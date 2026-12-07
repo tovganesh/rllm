@@ -3,7 +3,8 @@
 
 use rllm_backend_cpu::{
     ops::quant::{
-        quantize_f32_to_q4_0, quantize_f32_to_q4_k, quantize_f32_to_q5_k, quantize_f32_to_q6_k, quantize_f32_to_q8_0,
+        quantize_f32_to_q4_0, quantize_f32_to_q4_1, quantize_f32_to_q4_k, quantize_f32_to_q5_1, quantize_f32_to_q5_k,
+        quantize_f32_to_q6_k, quantize_f32_to_q8_0,
     },
     CpuBackend,
 };
@@ -44,6 +45,8 @@ fn quantize(t: &Tensor, dtype: DType) -> Tensor {
                 quantize_f32_to_q4_0(src, dst);
             }
         }
+        DType::Q4_1 => bytes = quantize_f32_to_q4_1(&data),
+        DType::Q5_1 => bytes = quantize_f32_to_q5_1(&data),
         DType::Q4_K => bytes = quantize_f32_to_q4_k(&data),
         DType::Q5_K => bytes = quantize_f32_to_q5_k(&data),
         DType::Q6_K => bytes = quantize_f32_to_q6_k(&data),
@@ -244,6 +247,16 @@ fn metal_matches_cpu_q8_0() {
 #[test]
 fn metal_matches_cpu_q4_0() {
     check(DType::Q4_0, 1e-4, 1e-3);
+}
+
+#[test]
+fn metal_matches_cpu_q4_1() {
+    check(DType::Q4_1, 1e-4, 1e-3);
+}
+
+#[test]
+fn metal_matches_cpu_q5_1() {
+    check(DType::Q5_1, 1e-4, 1e-3);
 }
 
 #[test]
@@ -592,6 +605,8 @@ fn check_small_batches(cfg: LlamaConfig, cfg_k: LlamaConfig, ms: &[usize]) {
         ("f16", f16_model()),
         ("q8_0", model(DType::Q8_0)),
         ("q4_0", model(DType::Q4_0)),
+        ("q4_1", model(DType::Q4_1)),
+        ("q5_1", model(DType::Q5_1)),
         ("q4_k/q6_k", model(DType::Q4_K)),
         ("q5_k/q6_k", model(DType::Q5_K)),
     ];
