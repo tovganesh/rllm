@@ -174,11 +174,11 @@ pub fn vec_dot_q4_0x4(grp: &[u8], a: &Q8Activations, off: usize, nb: usize) -> [
 
 /// Batches below this many rows run on the low-latency decode pool.
 #[cfg(target_arch = "aarch64")]
-const SMALL_BATCH_ROWS: usize = 32;
+pub(crate) const SMALL_BATCH_ROWS: usize = 32;
 
 /// Raw pointer that tasks writing disjoint output elements may share.
 #[derive(Clone, Copy)]
-struct OutPtr(*mut f32);
+pub(crate) struct OutPtr(pub(crate) *mut f32);
 // SAFETY: every task writes a disjoint set of elements (distinct column groups).
 unsafe impl Send for OutPtr {}
 unsafe impl Sync for OutPtr {}
@@ -186,7 +186,7 @@ unsafe impl Sync for OutPtr {}
 impl OutPtr {
     /// Going through a method makes closures capture the whole (Send) wrapper rather
     /// than the raw pointer field.
-    fn get(self) -> *mut f32 {
+    pub(crate) fn get(self) -> *mut f32 {
         self.0
     }
 }
