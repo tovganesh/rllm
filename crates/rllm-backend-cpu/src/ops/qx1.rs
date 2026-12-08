@@ -285,60 +285,122 @@ mod neon {
         out
     }
 
-    /// The 32 values of one block as `(values 0..16, values 16..32)`, unsigned.
-    #[inline(always)]
-    unsafe fn unpack<const Q5: bool>(p: *const u8) -> (uint8x16_t, uint8x16_t) {
-        let qs_off = layout(Q5).1;
-        let q = vld1q_u8(p.add(qs_off));
-        let mut lo = vandq_u8(q, vdupq_n_u8(0x0F));
-        let mut hi = vshrq_n_u8::<4>(q);
-        if Q5 {
-            let (h_lo, h_hi) = high_bits(p.add(4));
-            lo = vorrq_u8(lo, h_lo);
-            hi = vorrq_u8(hi, h_hi);
-        }
-        (lo, hi)
-    }
-
     /// Bytes of one unpacked block of a 4-row group: eight 16-byte `SMMLA` operands.
     const UNPACKED: usize = 128;
 
+    /// One block of a 4-row group, ready for the tile: the `SMMLA` right operands
+    /// `c0_01, c1_01, c2_01, c3_01, c0_23, ..` (values 0..8, 8..16, 16..24, 24..32 of
+    /// rows 0 and 1, then rows 2 and 3), `[16·d0..16·d3]` and the offsets `[m0..m3]`.
+    struct Block {
+        c: [int8x16_t; 8],
+        d: float32x4_t,
+        m: float32x4_t,
+    }
+
+    /// The u32 at byte `o` of each of the four rows.
+    #[inline(always)]
+    unsafe fn lanes4(rows: &[*const u8; 4], o: usize) -> uint32x4_t {
+        let ld = |r: usize| std::ptr::read_unaligned(rows[r].add(o) as *const u32);
+        let v = vdupq_n_u32(ld(0));
+        let v = vsetq_lane_u32::<1>(ld(1), v);
+        let v = vsetq_lane_u32::<2>(ld(2), v);
+        vsetq_lane_u32::<3>(ld(3), v)
+    }
+
+    /// The nibble bytes of two rows are interleaved in 8-byte halves first, so their
+    /// low nibbles are already the operands for values 0..8 and 8..16 (high nibbles:
+    /// 16..24, 24..32). `Q5_1` values are stored as `q - 16` in -16..16: `SLI` inserts
+    /// the inverted fifth bit's mask (`0xF0`, i.e. -16, where the bit is 0) above each
+    /// nibble, and the offset becomes `m + 16·d`.
+    #[inline(always)]
+    unsafe fn block<const Q5: bool>(rows: &[*const u8; 4], o: usize) -> Block {
+        let qs_off = layout(Q5).1;
+        let zip = |a: *const u8, b: *const u8| {
+            let (a, b) = (
+                vld1q_u64(a.add(o + qs_off) as *const u64),
+                vld1q_u64(b.add(o + qs_off) as *const u64),
+            );
+            (
+                vreinterpretq_u8_u64(vzip1q_u64(a, b)),
+                vreinterpretq_u8_u64(vzip2q_u64(a, b)),
+            )
+        };
+        let (a01, b01) = zip(rows[0], rows[1]);
+        let (a23, b23) = zip(rows[2], rows[3]);
+        let mask = vdupq_n_u8(0x0F);
+        let c = if Q5 {
+            // Inverted qh of rows 0..3; byte 4r + j holds the bits of values 8j..8j+8.
+            let nqh = vmvnq_u32(lanes4(rows, o + 4));
+            let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+            const IDX01: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4];
+            const IDX23: [u8; 16] = [8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 12, 12, 12, 12];
+            let (i01, i23) = (vld1q_u8(IDX01.as_ptr()), vld1q_u8(IDX23.as_ptr()));
+            // Masks for byte j of each row: qh shifted down by 8j.
+            let h = [
+                nqh,
+                vshrq_n_u32::<8>(nqh),
+                vshrq_n_u32::<16>(nqh),
+                vshrq_n_u32::<24>(nqh),
+            ]
+            .map(|v| vreinterpretq_u8_u32(v));
+            let hm = |j: usize, idx: uint8x16_t| vtstq_u8(vqtbl1q_u8(h[j], idx), bits);
+            let ins = |q: uint8x16_t, j: usize, idx: uint8x16_t| vreinterpretq_s8_u8(vsliq_n_u8::<4>(q, hm(j, idx)));
+            [
+                ins(a01, 0, i01),
+                ins(b01, 1, i01),
+                ins(vshrq_n_u8::<4>(a01), 2, i01),
+                ins(vshrq_n_u8::<4>(b01), 3, i01),
+                ins(a23, 0, i23),
+                ins(b23, 1, i23),
+                ins(vshrq_n_u8::<4>(a23), 2, i23),
+                ins(vshrq_n_u8::<4>(b23), 3, i23),
+            ]
+        } else {
+            [
+                vandq_u8(a01, mask),
+                vandq_u8(b01, mask),
+                vshrq_n_u8::<4>(a01),
+                vshrq_n_u8::<4>(b01),
+                vandq_u8(a23, mask),
+                vandq_u8(b23, mask),
+                vshrq_n_u8::<4>(a23),
+                vshrq_n_u8::<4>(b23),
+            ]
+            .map(|v| vreinterpretq_s8_u8(v))
+        };
+        // The four rows' [d, m] pairs (one u32 lane each): d in even, m in odd u16 lanes.
+        let dm = vreinterpretq_u16_u32(lanes4(rows, o));
+        let (d, m) = (vuzp1q_u16(dm, dm), vuzp2q_u16(dm, dm));
+        let d = vmulq_f32(f16x4_from(vget_low_u16(d)), vdupq_n_f32(16.0));
+        let m = f16x4_from(vget_low_u16(m));
+        Block {
+            c,
+            d,
+            m: if Q5 { vaddq_f32(m, d) } else { m },
+        }
+    }
+
     /// Unpacks the `nb` blocks of weight rows `w`, `+row_bytes`, .. (4 rows) into
-    /// `SMMLA` operands (`ops`: per block `c0_01, c1_01, c2_01, c3_01, c0_23, ..`) and
-    /// scales (`sc`: per block `[16·d0..16·d3]`, then `[m0..m3]`).
+    /// `SMMLA` operands (`ops`, 8 per block) and scales (`sc`: per block `d`, then `m`).
     #[inline(always)]
     unsafe fn unpack_group<const Q5: bool>(w: *const u8, row_bytes: usize, nb: usize, ops: *mut i8, sc: *mut f32) {
         let bytes = layout(Q5).0;
         let rows = [w, w.add(row_bytes), w.add(2 * row_bytes), w.add(3 * row_bytes)];
-        let sixteen = vdupq_n_f32(16.0);
-        let zip = |a: uint8x16_t, b: uint8x16_t, dst: *mut i8| {
-            let (a, b) = (vreinterpretq_u64_u8(a), vreinterpretq_u64_u8(b));
-            vst1q_s8(dst, vreinterpretq_s8_u64(vzip1q_u64(a, b)));
-            vst1q_s8(dst.add(16), vreinterpretq_s8_u64(vzip2q_u64(a, b)));
-        };
         for b in 0..nb {
-            let o = b * bytes;
+            let blk = block::<Q5>(&rows, b * bytes);
             let dst = ops.add(b * UNPACKED);
-            let (l0, h0) = unpack::<Q5>(rows[0].add(o));
-            let (l1, h1) = unpack::<Q5>(rows[1].add(o));
-            let (l2, h2) = unpack::<Q5>(rows[2].add(o));
-            let (l3, h3) = unpack::<Q5>(rows[3].add(o));
-            zip(l0, l1, dst);
-            zip(h0, h1, dst.add(32));
-            zip(l2, l3, dst.add(64));
-            zip(h2, h3, dst.add(96));
-            // The four rows' [d, m] pairs: d in even, m in odd u16 lanes.
-            let dm = |r: usize| std::ptr::read_unaligned(rows[r].add(o) as *const u32);
-            let dm01 = vcreate_u16(dm(0) as u64 | (dm(1) as u64) << 32);
-            let dm23 = vcreate_u16(dm(2) as u64 | (dm(3) as u64) << 32);
-            vst1q_f32(sc.add(8 * b), vmulq_f32(f16x4_from(vuzp1_u16(dm01, dm23)), sixteen));
-            vst1q_f32(sc.add(8 * b + 4), f16x4_from(vuzp2_u16(dm01, dm23)));
+            for (i, c) in blk.c.iter().enumerate() {
+                vst1q_s8(dst.add(16 * i), *c);
+            }
+            vst1q_f32(sc.add(8 * b), blk.d);
+            vst1q_f32(sc.add(8 * b + 4), blk.m);
         }
     }
 
     /// Weight-row groups `g0..g1` (4 rows each) against all `m` activation rows, up to
-    /// 4 row pairs at a time. Each group is unpacked once into a buffer (8 KB per 2048
-    /// columns), so the unpacking is not repeated for every activation row pair.
+    /// 4 row pairs at a time. Up to 8 rows each group is unpacked in registers; for more,
+    /// once into a buffer (8 KB per 2048 columns), so the unpacking is not repeated for
+    /// every 4 activation row pairs.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "dotprod,i8mm")]
     pub(super) unsafe fn gemm_task<const Q5: bool>(
@@ -391,6 +453,23 @@ mod neon {
         sc: &mut [f32],
     ) {
         let pairs = m.div_ceil(2);
+        if pairs <= 4 {
+            // One pass over the activations (up to 8 rows): unpack in registers, no
+            // buffer. Re-unpacking per pass is no faster than the buffer for more rows.
+            let bytes = layout(Q5).0;
+            for g in g0..g1 {
+                let w = weight.as_ptr().add(4 * g * row_bytes);
+                let rows = [w, w.add(row_bytes), w.add(2 * row_bytes), w.add(3 * row_bytes)];
+                let src = |b: usize| block::<Q5>(&rows, b * bytes);
+                match pairs {
+                    4 => tile::<4>(src, packed, nb, 0, g, m, n, out),
+                    3 => tile::<3>(src, packed, nb, 0, g, m, n, out),
+                    2 => tile::<2>(src, packed, nb, 0, g, m, n, out),
+                    _ => tile::<1>(src, packed, nb, 0, g, m, n, out),
+                }
+            }
+            return;
+        }
         for g in g0..g1 {
             let i = g - g0;
             unpack_group::<Q5>(
@@ -407,23 +486,31 @@ mod neon {
             for g in g0..g1 {
                 let i = g - g0;
                 let (o, s) = (ops.as_ptr().add(i * nb * UNPACKED), sc.as_ptr().add(i * nb * 8));
+                let src = |b: usize| {
+                    let c = o.add(b * UNPACKED);
+                    Block {
+                        c: std::array::from_fn(|j| vld1q_s8(c.add(16 * j))),
+                        d: vld1q_f32(s.add(8 * b)),
+                        m: vld1q_f32(s.add(8 * b + 4)),
+                    }
+                };
                 match tp {
-                    4 => tile::<4>(o, s, packed, nb, p, g, m, n, out),
-                    3 => tile::<3>(o, s, packed, nb, p, g, m, n, out),
-                    2 => tile::<2>(o, s, packed, nb, p, g, m, n, out),
-                    _ => tile::<1>(o, s, packed, nb, p, g, m, n, out),
+                    4 => tile::<4>(src, packed, nb, p, g, m, n, out),
+                    3 => tile::<3>(src, packed, nb, p, g, m, n, out),
+                    2 => tile::<2>(src, packed, nb, p, g, m, n, out),
+                    _ => tile::<1>(src, packed, nb, p, g, m, n, out),
                 }
             }
             p += tp;
         }
     }
 
-    /// An unpacked 4-row group × `TP` activation row pairs over all `nb` blocks.
+    /// A 4-row group (block `b` from `src(b)`) × `TP` activation row pairs over all
+    /// `nb` blocks.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn tile<const TP: usize>(
-        ops: *const i8,
-        sc: *const f32,
+        src: impl Fn(usize) -> Block,
         packed: &crate::ops::repack::PackedPairs,
         nb: usize,
         p0: usize,
@@ -435,12 +522,8 @@ mod neon {
         let mut acc01 = [vdupq_n_f32(0.0); TP];
         let mut acc23 = [vdupq_n_f32(0.0); TP];
         for b in 0..nb {
-            let c = ops.add(b * UNPACKED);
-            let ld = |i: usize| vld1q_s8(c.add(16 * i));
-            let (c0_01, c1_01, c2_01, c3_01) = (ld(0), ld(1), ld(2), ld(3));
-            let (c0_23, c1_23, c2_23, c3_23) = (ld(4), ld(5), ld(6), ld(7));
-            let d = vld1q_f32(sc.add(8 * b));
-            let mv = vld1q_f32(sc.add(8 * b + 4));
+            let Block { c, d, m: mv } = src(b);
+            let [c0_01, c1_01, c2_01, c3_01, c0_23, c1_23, c2_23, c3_23] = c;
             let d01 = vcombine_f32(vget_low_f32(d), vget_low_f32(d));
             let d23 = vcombine_f32(vget_high_f32(d), vget_high_f32(d));
             let m01 = vcombine_f32(vget_low_f32(mv), vget_low_f32(mv));
@@ -605,6 +688,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    /// Micro-benchmark against the `Q8_0` i8mm GEMM on the same shapes:
+    /// `cargo test --release -p rllm-backend-cpu qx1_gemm_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[cfg(target_arch = "aarch64")]
+    fn qx1_gemm_bench() {
+        let shapes = [(2048usize, 2048usize), (8192, 2048), (2048, 8192)];
+        for m in [8usize, 16, 32, 64, 128] {
+            let mut line = format!("m={m:4}");
+            for fmt in 0..3 {
+                let mut total = 0.0;
+                for &(n, k) in &shapes {
+                    let w = match fmt {
+                        0 => {
+                            let mut w = vec![0u8; n * k / 32 * 34];
+                            crate::ops::quant::quantize_f32_to_q8_0(&data(n * k, 1), &mut w);
+                            w
+                        }
+                        f => random_blocks(f == 2, n * k / QK, 1),
+                    };
+                    let x = data(m * k, 2);
+                    let mut out = vec![0f32; m * n];
+                    let run = |out: &mut [f32]| match fmt {
+                        0 => crate::ops::repack::gemm_q8_0_i8mm(&w, &x, out, m, n, k).unwrap(),
+                        1 => gemm_i8mm::<false>(&w, &x, out, m, n, k).unwrap(),
+                        _ => gemm_i8mm::<true>(&w, &x, out, m, n, k).unwrap(),
+                    };
+                    run(&mut out);
+                    let reps = 30;
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        run(&mut out);
+                    }
+                    total += t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                }
+                line += &format!("  {}={total:6.0}us", ["q8_0", "q4_1", "q5_1"][fmt]);
+            }
+            println!("{line}");
         }
     }
 }
