@@ -152,6 +152,23 @@ The CPU prompt cost comes from the i8mm tile. Unlike Q8_0's, it adds the offset 
 
 Tests: the CPU kernels (decode, multi-row and i8mm) against a scalar reference on random blocks (every bit pattern), a backend `linear` test through `pack_weight` (the x86 requantization included) against a dense reference, and Metal against the CPU for Q4_1 and Q5_1 models, including 2–32-token batches against token-by-token decode. All 16 mutations of the offsets, fifth bits, scale lanes and operand order failed the tests.
 
+#### Short batches (PR #48)
+
+Batches of up to 8 rows make one pass over the activations, so the i8mm GEMM now unpacks each 4-row weight group straight into registers instead of through the per-thread buffer. The unpacking is also cheaper. The nibble bytes of two rows are interleaved before the nibbles are split, which saves four zips per block. `Q5_1` values are stored as `q − 16`: one `SLI` puts the inverted fifth bit's mask above each nibble, replacing an `AND` and an `ORR`, and the offset becomes `m + 16·d`. Micro-benchmark (`qx1::tests::qx1_gemm_bench`, 2048×2048 + 8192×2048 + 2048×8192, all cores, 8 rows): Q4_1 880 → 720 µs and Q5_1 1,000 → 860 µs; the Q8_0 GEMM takes 650 µs.
+
+Interleaved A/B against main (default threads, 2–3 rounds each):
+
+| model | pp2 | pp4 | pp8 | pp16–pp128 |
+| --- | ---: | ---: | ---: | ---: |
+| Llama-3.2-1B Q4_1 | 125 → 153 (+22%) | 202 → 266 (+32%) | 322 → 349 (+8%) | unchanged |
+| Llama-3.2-1B Q5_1 | 109 → 127 (+17%) | 191 → 203 (+6%) | 292 → 304 (+4%) | unchanged |
+| SmolLM2-135M Q4_1 | | | 1,573 → 1,674 (+6%) | unchanged |
+| SmolLM2-135M Q5_1 | | | 1,566 → 1,688 (+8%) | unchanged |
+
+Decode is unchanged. Perplexity on SmolLM2-135M is bit-identical (Q4_1 58.0896, Q5_1 49.0029). From 16 rows up, the rest of the gap to Q8_0 is the per-block offset, about 12% of the GEMM. Two attempts to remove it were reverted:
+- Computing the offsets after the tiles as one Accelerate `sgemm` (activation sums × weight offsets) was slower at 16 rows. The f32 offset matrix adds 4 bytes per 20–24-byte weight block, written and read back.
+- Unpacking in registers for up to 16 rows (two passes) was no faster than the buffer.
+
 ### K-quant prompts on i8mm (Llama-3.2-1B, Apple M4 CPU)
 
 Since PR #46, CPU batches of Q4_K / Q5_K / Q6_K weights use i8mm `SMMLA` (`ops/kmm.rs`) instead of per-row `SDOT` (2–31 rows) or dequantize + Accelerate (32+ rows). Activations are quantized to `Q8_K` and packed in row pairs (16-byte loads are the 2×8 left operand). Two weight rows are unpacked per tile (nibbles, Q5_K fifth bits, Q6_K high bits and `-32`) and interleaved with 64-bit zips, so the weight needs no second copy. Each 2×2 tile of sub-block sums is scaled by both rows' sub-block scales in int32 (one `TBL` builds the scale vector), and the Q4_K / Q5_K mins are applied once per super-block from the activations' per-32 sums. Micro-benchmark (`kmm::bench::kmm_bench`, 2048×2048 + 8192×2048 + 2048×8192, all cores): 1.1–1.7x faster than `SDOT` at 2–16 rows, 2.7–3x at 32–256. It beats dequantize + Accelerate up to ~256 rows on all 10 cores, but only up to ~100 rows with `--threads 4`, so the batch limit is 28 rows per GEMM thread.
