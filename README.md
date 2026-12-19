@@ -8,7 +8,7 @@
 A modular, multi-backend LLM inference engine and hybrid RAG platform written in Rust from the ground up.
 
 > [!WARNING]
-> **`rllm` is an early-stage prototype.** It can load and run small LLaMA-, Qwen2/2.5-, Qwen3- and Gemma 3-architecture GGUF chat models and BERT-architecture GGUF embedding models on the CPU or an Apple GPU (Metal), with outputs verified against llama.cpp, and answer questions over indexed documents with cited sources. On an Apple M4 its CPU prompt processing is 1.3–3.3x faster than llama.cpp's CPU backend at 512 tokens, decode is at parity with llama.cpp or ahead on both CPU and Metal across Q8_0 / Q4_K_M / Q4_0 (CPU 0.97–1.08x), and Metal prompt processing is 0.94–1.10x of llama.cpp's Metal backend. See [Known Issues & Limitations](#-known-issues--limitations). Do not use it for anything beyond experimentation and development.
+> **`rllm` is an early-stage prototype.** It can load and run small LLaMA-, Qwen2/2.5-, Qwen3- and Gemma 3-architecture GGUF chat models and BERT-architecture GGUF embedding models on the CPU (ARM64 and x86_64) or an Apple GPU (Metal), with outputs verified against llama.cpp, and answer questions over indexed documents with cited sources. On an Apple M4 its CPU prompt processing is 1.3–3.3x faster than llama.cpp's CPU backend at 512 tokens, decode is at parity with llama.cpp or ahead on both CPU and Metal across Q8_0 / Q4_K_M / Q4_0 (CPU 0.97–1.08x), and Metal prompt processing is 0.94–1.10x of llama.cpp's Metal backend. See [Known Issues & Limitations](#-known-issues--limitations). Do not use it for anything beyond experimentation and development.
 
 ---
 
@@ -96,6 +96,7 @@ Remaining limitations:
 4. **Small models rarely write `[n]` citations.** SmolLM2-135M answers correctly from the sources but usually without citation markers; the response then carries a warning. Dense thresholds are calibrated only for bge-small-en-v1.5 and all-MiniLM-L6-v2. The reranker is lexical, not a neural cross-encoder.
 5. **No authentication, per-client rate limiting or TLS** — put rllm behind a reverse proxy for anything exposed. A single engine thread serves one model per process.
 6. **The prefix cache shares whole blocks only** (no copy-on-write of partial blocks), and only exact prefixes: RAG prompts whose retrieved passages differ reuse just the instructions before them.
+7. **Windows is untested.** CI builds and tests macOS arm64, Linux x86_64 and Linux arm64 only. On non-Apple CPUs the default thread count is every logical processor (SMT siblings and Intel E-cores included), which may not be the fastest setting; pass `--threads` to choose. See [docs/HANDOVER.md](docs/HANDOVER.md).
 
 ---
 
@@ -104,9 +105,9 @@ Remaining limitations:
 - **P0 — Correctness:** ✅ done — projection layout, causal prefill, per-token RoPE, prefix-cache block ownership, aligned storage, input bounds, numerical reference tests.
 - **P1 — Real models:** ✅ done — GGUF loading, BPE and WordPiece tokenizers, chat templates, `rllm generate`, real-model chat completions, BERT embedding models, LLM-generated RAG answers with verified citations.
 - **P2 — Serving:** ✅ done — dedicated engine thread with per-request channels, SSE streaming, cancellation on disconnect, queue/`max_tokens`/body limits with 429s, structured errors, Prometheus metrics, graceful shutdown.
-- **P3 — Performance & backends:** 🟡 CPU and Metal done — int8 `SDOT` kernels, Accelerate GEMM, parallelism tuning, a spinning decode thread pool, small-batch (2–32 token) kernels, prompt-lookup speculative decoding, GQA-grouped attention, native Q4_K / Q5_K / Q6_K kernels on CPU and Metal, repacked Q4_0 with i8mm, a Metal executor with tiled attention, perplexity/greedy parity tests against llama.cpp CPU and Metal. GQA-shared Metal decode attention, native F16 weights. AVX2 and AVX-512 VNNI kernels with 8-row interleaved weight tiles on x86_64. i8mm K-quant prompt kernels. Remaining: AMX, CUDA.
+- **P3 — Performance & backends:** 🟡 CPU and Metal done — int8 `SDOT` kernels, Accelerate GEMM, parallelism tuning, a spinning decode thread pool, small-batch (2–32 token) kernels, prompt-lookup speculative decoding, GQA-grouped attention, native Q4_K / Q5_K / Q6_K kernels on CPU and Metal, repacked Q4_0 with i8mm, a Metal executor with tiled attention, perplexity/greedy parity tests against llama.cpp CPU and Metal. GQA-shared Metal decode attention, native F16 weights. AVX2 and AVX-512 VNNI kernels with 8-row interleaved weight tiles on x86_64. i8mm K-quant prompt kernels. Native Q4_1 / Q5_1 kernels on CPU and Metal. Remaining (x86 CPU, see [docs/HANDOVER.md](docs/HANDOVER.md)): native x86 tiles for Q5_K / Q4_1 / Q5_1, AVX-VNNI for client CPUs, thread counts on hybrid / SMT CPUs, small-model threading, Windows support, AMX. Also remaining: CUDA.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the target design and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark status.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the target design, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark status and [docs/HANDOVER.md](docs/HANDOVER.md) for the working conventions and the open x86 CPU work.
 
 ---
 
@@ -116,16 +117,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the target design and [docs
 rllm/
 ├── crates/
 │   ├── rllm-core/          # Tensor, Shape, DType, Device, Backend trait, errors
-│   ├── rllm-backend-cpu/   # CPU kernels (NEON dot/GEMV, Q4_0/Q8_0 GEMV, PagedAttention, norms, RoPE)
+│   ├── rllm-backend-cpu/   # CPU kernels (NEON/SDOT/i8mm, AVX2/AVX-512 VNNI, quantized GEMV/GEMM, PagedAttention, norms, RoPE)
 │   ├── rllm-backend-metal/ # Metal (Apple GPU) LLaMA executor + MSL kernels
 │   ├── rllm-models/        # LLaMA decoder, BERT embedder, GGUF reader/loader, BPE + WordPiece tokenizers, chat templates
 │   ├── rllm-scheduler/     # Block allocator, radix prefix cache, continuous batching, sampler
 │   ├── rllm-rag/           # Chunker, HNSW, BM25, RRF fusion, lexical reranker, grounding
 │   ├── rllm-server/        # Axum HTTP API
-│   └── rllm-cli/           # `serve`, `bench`, `rag-demo`
+│   └── rllm-cli/           # `serve`, `generate`, `perplexity`, `bench`, `rag-demo`
 ├── docker/                 # Dockerfile.inference (port 8000), Dockerfile.rag (port 8080)
 ├── docker-compose.yml
-└── docs/                   # ARCHITECTURE.md, BENCHMARKS.md
+└── docs/                   # ARCHITECTURE.md, BENCHMARKS.md, HANDOVER.md
 ```
 
 ---
@@ -133,7 +134,8 @@ rllm/
 ## 🛠️ Local Development
 
 ### Prerequisites
-- Rust 1.89+ (AVX-512 intrinsics in the x86 kernels; also required by locked dependencies)
+- Rust 1.89+ (AVX-512 intrinsics in the x86 kernels; also required by locked dependencies). CI uses 1.99.1.
+- Windows: untested so far. Use the MSVC toolchain (`x86_64-pc-windows-msvc`, Visual Studio Build Tools); see [docs/HANDOVER.md](docs/HANDOVER.md).
 
 ### Build & Test
 ```bash
