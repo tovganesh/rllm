@@ -169,6 +169,18 @@ Decode is unchanged. Perplexity on SmolLM2-135M is bit-identical (Q4_1 58.0896, 
 - Computing the offsets after the tiles as one Accelerate `sgemm` (activation sums × weight offsets) was slower at 16 rows. The f32 offset matrix adds 4 bytes per 20–24-byte weight block, written and read back.
 - Unpacking in registers for up to 16 rows (two passes) was no faster than the buffer.
 
+#### Q5_1 decode (PR #49)
+
+The single-row and multi-row `Q5_1` kernels now use the same `q − 16` form as the GEMM. Each 16-value half takes one `SLI` of the inverted fifth bit's mask instead of an `AND`, an `ORR` and the nibble mask. The offset `m + 16·d` costs one multiply-add per block on the `[d, m]` pair. Interleaved decode A/B against main (tg64, 3 rounds):
+
+| model | tok/s |
+| --- | ---: |
+| Llama-3.2-1B Q5_1 | 87.5 → 89.2 (+2%) |
+| SmolLM2-135M Q5_1 | 404 → 415 (+3%) |
+| SmolLM2-135M Q5_K_M | 400 → 419 (+5%) |
+
+Llama is limited by memory bandwidth: per byte of weights, Q5_1 already decodes as fast as Q4_1 (24 vs 20 bytes per block). SmolLM2 is compute-bound, so it gains more, but Q5_1 still decodes about 20% slower than Q4_1 there (430 vs 527 tok/s). Perplexity is bit-identical (49.0029). Broadcasting `qh` with a vector load and inverting it in the vector unit was no faster.
+
 ### K-quant prompts on i8mm (Llama-3.2-1B, Apple M4 CPU)
 
 Since PR #46, CPU batches of Q4_K / Q5_K / Q6_K weights use i8mm `SMMLA` (`ops/kmm.rs`) instead of per-row `SDOT` (2–31 rows) or dequantize + Accelerate (32+ rows). Activations are quantized to `Q8_K` and packed in row pairs (16-byte loads are the 2×8 left operand). Two weight rows are unpacked per tile (nibbles, Q5_K fifth bits, Q6_K high bits and `-32`) and interleaved with 64-bit zips, so the weight needs no second copy. Each 2×2 tile of sub-block sums is scaled by both rows' sub-block scales in int32 (one `TBL` builds the scale vector), and the Q4_K / Q5_K mins are applied once per super-block from the activations' per-32 sums. Micro-benchmark (`kmm::bench::kmm_bench`, 2048×2048 + 8192×2048 + 2048×8192, all cores): 1.1–1.7x faster than `SDOT` at 2–16 rows, 2.7–3x at 32–256. It beats dequantize + Accelerate up to ~256 rows on all 10 cores, but only up to ~100 rows with `--threads 4`, so the batch limit is 28 rows per GEMM thread.
