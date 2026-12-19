@@ -150,31 +150,46 @@ mod neon {
         acc
     }
 
-    /// The fifth bits of a `Q5_1` block (`qh` at `p`) as `0x10` bytes: `(values 0..16,
-    /// values 16..32)`. One `TBL` spreads each `qh` byte over eight lanes, a bit test
-    /// against `[1, 2, 4, .., 128]` picks each lane's bit.
+    /// The 32 values of the block at `p` as `(values 0..16, values 16..32)`: `q` for
+    /// `Q4_1`, `q - 16` for `Q5_1`, whose offset is then `m + 16·d` (see [`dm`]). For
+    /// `Q5_1`, one `TBL` spreads each byte of the inverted `qh` over eight lanes, a bit
+    /// test against `[1, 2, 4, .., 128]` makes each lane's mask (`0xFF` where the fifth
+    /// bit is 0), and `SLI` puts it above the nibble: `0xF0 | q`, i.e. `q - 16`.
     #[inline(always)]
-    unsafe fn high_bits(p: *const u8) -> (uint8x16_t, uint8x16_t) {
+    unsafe fn unpack<const Q5: bool>(p: *const u8) -> (int8x16_t, int8x16_t) {
+        let q = vld1q_u8(p.add(layout(Q5).1));
+        let hi = vshrq_n_u8::<4>(q);
+        if !Q5 {
+            return (
+                vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))),
+                vreinterpretq_s8_u8(hi),
+            );
+        }
         const IDX: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
-        let v = vreinterpretq_u8_u32(vdupq_n_u32(std::ptr::read_unaligned(p as *const u32)));
+        let v = vreinterpretq_u8_u32(vdupq_n_u32(!std::ptr::read_unaligned(p.add(4) as *const u32)));
         let idx = vld1q_u8(IDX.as_ptr());
         let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-        let bit16 = vdupq_n_u8(0x10);
-        let h_lo = vqtbl1q_u8(v, idx);
-        let h_hi = vqtbl1q_u8(v, vaddq_u8(idx, vdupq_n_u8(2)));
+        let m_lo = vtstq_u8(vqtbl1q_u8(v, idx), bits);
+        let m_hi = vtstq_u8(vqtbl1q_u8(v, vaddq_u8(idx, vdupq_n_u8(2))), bits);
         (
-            vandq_u8(vtstq_u8(h_lo, bits), bit16),
-            vandq_u8(vtstq_u8(h_hi, bits), bit16),
+            vreinterpretq_s8_u8(vsliq_n_u8::<4>(q, m_lo)),
+            vreinterpretq_s8_u8(vsliq_n_u8::<4>(hi, m_hi)),
         )
     }
 
-    /// `[d, m]` of the block at `p` as f32 (`FCVTL`).
+    /// `[d, m]` of the block at `p` as f32 (`FCVTL`), with `m + 16·d` for `Q5_1` (whose
+    /// values [`unpack`] gives as `q - 16`).
     #[inline(always)]
-    unsafe fn dm(p: *const u8) -> float32x2_t {
+    unsafe fn dm<const Q5: bool>(p: *const u8) -> float32x2_t {
         let h = vreinterpret_u16_u32(vld1_dup_u32(p as *const u32));
         let out: float32x4_t;
         asm!("fcvtl {o:v}.4s, {i:v}.4h", o = out(vreg) out, i = in(vreg) h, options(pure, nomem, nostack));
-        vget_low_f32(out)
+        let dm = vget_low_f32(out);
+        if Q5 {
+            vfma_lane_f32::<0>(dm, vcreate_f32((16f32.to_bits() as u64) << 32), dm)
+        } else {
+            dm
+        }
     }
 
     /// One activation row (decode): two blocks per iteration for instruction-level
@@ -182,30 +197,18 @@ mod neon {
     /// of its running sum is the offset term.
     #[target_feature(enable = "dotprod")]
     pub unsafe fn dot_one<const Q5: bool>(w: &[u8], a: &Q8Activations, off: usize, nb: usize) -> f32 {
-        let (bytes, qs_off) = layout(Q5);
+        let bytes = layout(Q5).0;
         assert!(w.len() >= nb * bytes);
         assert!(a.qs.len() >= (off + nb) * QK && a.dsum.len() >= 2 * (off + nb));
         let wp = w.as_ptr();
         let ap = a.qs.as_ptr().add(off * QK);
         let ds = a.dsum.as_ptr().add(2 * off);
-        let mask = vdupq_n_u8(0x0F);
         let block = |b: usize| -> (int32x4_t, float32x2_t) {
             let p = wp.add(b * bytes);
-            let q = vld1q_u8(p.add(qs_off));
-            let mut lo = vandq_u8(q, mask);
-            let mut hi = vshrq_n_u8::<4>(q);
-            if Q5 {
-                let (h_lo, h_hi) = high_bits(p.add(4));
-                lo = vorrq_u8(lo, h_lo);
-                hi = vorrq_u8(hi, h_hi);
-            }
+            let (lo, hi) = unpack::<Q5>(p);
             let x = ap.add(b * QK);
-            let i = sdot(
-                sdot(vdupq_n_s32(0), vreinterpretq_s8_u8(lo), vld1q_s8(x)),
-                vreinterpretq_s8_u8(hi),
-                vld1q_s8(x.add(16)),
-            );
-            (i, vmul_f32(dm(p), vld1_f32(ds.add(2 * b))))
+            let i = sdot(sdot(vdupq_n_s32(0), lo, vld1q_s8(x)), hi, vld1q_s8(x.add(16)));
+            (i, vmul_f32(dm::<Q5>(p), vld1_f32(ds.add(2 * b))))
         };
         let (mut acc0, mut acc1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
         let (mut off0, mut off1) = (vdup_n_f32(0.0), vdup_n_f32(0.0));
@@ -236,27 +239,19 @@ mod neon {
         offs: [usize; R],
         nb: usize,
     ) -> [f32; R] {
-        let (bytes, qs_off) = layout(Q5);
+        let bytes = layout(Q5).0;
         assert!(w.len() >= nb * bytes);
         for &o in &offs {
             assert!(a.qs.len() >= (o + nb) * QK && a.d.len() >= o + nb && a.sums.len() >= o + nb);
         }
         let wp = w.as_ptr();
-        let mask = vdupq_n_u8(0x0F);
         let mut acc = [vdupq_n_f32(0.0); R];
         let mut offset = [0f32; R];
         for b in 0..nb {
             let p = wp.add(b * bytes);
-            let q = vld1q_u8(p.add(qs_off));
-            let mut lo = vandq_u8(q, mask);
-            let mut hi = vshrq_n_u8::<4>(q);
-            if Q5 {
-                let (h_lo, h_hi) = high_bits(p.add(4));
-                lo = vorrq_u8(lo, h_lo);
-                hi = vorrq_u8(hi, h_hi);
-            }
-            let (lo, hi) = (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi));
-            let (dw, mw) = (f16_at(w, b * bytes), f16_at(w, b * bytes + 2));
+            let (lo, hi) = unpack::<Q5>(p);
+            let f = dm::<Q5>(p);
+            let (dw, mw) = (vget_lane_f32::<0>(f), vget_lane_f32::<1>(f));
             for r in 0..R {
                 let blk = offs[r] + b;
                 let ap = a.qs.as_ptr().add(blk * QK);
