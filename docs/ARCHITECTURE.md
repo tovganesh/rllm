@@ -29,7 +29,7 @@ flowchart TD
         Batcher["Continuous batching + engine thread ✅"]
         Paged["Paged KV block allocator ✅"]
         Radix["Radix prefix cache ✅"]
-        SpecDec["Speculative decoding 📋"]
+        SpecDec["Speculative decoding 🟡 (prompt lookup)"]
     end
 
     subgraph ModelLayer ["Models (rllm-models)"]
@@ -41,7 +41,7 @@ flowchart TD
 
     subgraph ComputeLayer ["Backends"]
         Trait["Backend trait (rllm-core) ✅"]
-        CPU["rllm-backend-cpu ✅ (NEON SDOT, Accelerate; AVX2/AVX-512 📋)"]
+        CPU["rllm-backend-cpu ✅ (NEON SDOT / i8mm, Accelerate, AVX2 / AVX-512 VNNI)"]
         Metal["rllm-backend-metal ✅ (MetalLlama executor)"]
         CUDA["rllm-backend-cuda 📋"]
     end
