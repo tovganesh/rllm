@@ -401,6 +401,26 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**Native Q5_K tiles on x86_64**
+
+Q5_K weights used to be requantized to Q8_0 tiles on x86. They now have their own 8-row layout, `Q5_Kx8`: the Q4_K tile followed by eight chunks of fifth bits, 180 bytes per row and super-block against 272 for Q8_0. Llama-3.2-1B Q5_K_M decodes with 921 MB of private memory instead of 1,207 MB (−24%), and the requantization error is gone.
+
+i9-13900H, Windows 11, default threads, `main` against this change in alternating order, medians in tokens/s. Other programs were using some of the CPU:
+
+| model | test | Q8_0 tiles | native Q5_K | paired change | rounds won |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1B Q5_K_M, AVX-VNNI | pp128 | 166 | 180 | **+13%** | 8 of 8 |
+| 1B Q5_K_M, AVX-VNNI | tg32 | 32.1 | 37.6 | **+18%** | 8 of 8 |
+| 1B Q5_K_M, AVX2 | pp128 | 149 | 171 | +20% (noisy, quartiles −18 to +29) | 4 of 6 |
+| 1B Q5_K_M, AVX2 | tg32 | 33.5 | 39.2 | **+17%** | 5 of 6 |
+| SmolLM2 Q5_K_M, AVX-VNNI | pp128 | 436 | 425 | −4% | 2 of 8 |
+| SmolLM2 Q5_K_M, AVX-VNNI | tg32 | 159 | 162 | +4% | 6 of 8 |
+
+- **Where the gain comes from:** memory traffic. On weights already in cache the Q5_K kernel is slower than the Q8_0 one: 45 against 55 GMAC/s for one row on a P-core, 67–72 against 77 for four rows, and about 10 against 13 for one row on an E-core. That is why SmolLM2, whose weights are small, hardly changes. Only its 1536-wide layers are Q5_K; its 576-wide ones are Q5_1, which is still requantized.
+- **Q4_K** shares the kernel source and keeps its speed (1B Q4_K_M: −0.5% and −0.2%). Unrolling its sub-block loop like Q5_K's made its AVX-VNNI prompt kernel 13% slower, so only Q5_K is unrolled.
+- **AVX2 limit:** 16-bit sums hold eight products of 4-bit weights but only four of 5-bit ones, so the AVX2 kernel widens twice per sub-block. A test with all-maximum weights and activations covers it; random blocks alone are far from the limit.
+- **Correctness:** SmolLM2 Q5_K_M perplexity is within 0.22% of llama.cpp with both kernel sets. Eight planted bugs each fail the tests.
+
 **Decode threads on Intel hybrid CPUs (Windows)**
 
 rllm used every logical processor for decode on Windows. On an i9-13900H (6 P-cores with SMT and 8 E-cores, 20 logical processors) that was the slowest setting measured. Each decode step waits for every worker, and with 20 workers some share a core or are preempted. `threads.rs` now reads the core types from Windows and sizes the decode pool as on Apple Silicon: the P-cores (6), plus up to as many E-cores for models at least 1024 wide (12). The Rayon pool, used for prompts, still has every logical processor.
