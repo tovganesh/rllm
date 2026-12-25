@@ -1,5 +1,5 @@
 //! Weights repacked into interleaved groups of eight rows for the x86 tile kernels in
-//! [`super::x86`] (`DType::Q8_0x8`, `Q4_0x8`, `Q4_Kx8`, `Q6_Kx8`).
+//! [`super::x86`] (`DType::Q8_0x8`, `Q4_0x8`, `Q4_Kx8`, `Q5_Kx8`, `Q6_Kx8`).
 //!
 //! The quantized values of a group are stored in 32-byte chunks holding four
 //! consecutive bytes of each of the eight rows, so one 256-bit load is the same four
@@ -18,8 +18,9 @@
 //! byte `i` holds values `i` (low nibble) and `16 + i` (high)). Per 256-value
 //! super-block (`Q4_Kx8`, 1,184 bytes): `d[8]`, `dmin[8]` (f16), the 6-bit sub-block
 //! scales and mins unpacked to bytes as `[sub-block][row]` (64 + 64), then 32 chunks of
-//! `qs`. `Q6_Kx8` (1,680 bytes): `d[8]`, the int8 sub-block scales as `[sub-block][row]`
-//! (128), 32 chunks of `ql`, 16 chunks of `qh`. All but `Q4_Kx8` keep the source size.
+//! `qs`. `Q5_Kx8` (1,440 bytes) is the same followed by 8 chunks of `qh` (the fifth bits).
+//! `Q6_Kx8` (1,680 bytes): `d[8]`, the int8 sub-block scales as `[sub-block][row]`
+//! (128), 32 chunks of `ql`, 16 chunks of `qh`. All but `Q4_Kx8` and `Q5_Kx8` keep the source size.
 
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
@@ -28,7 +29,7 @@ use super::kdot::q4_k_scales_mins;
 use super::kdot::quantize_q8_k;
 #[cfg(target_arch = "x86_64")]
 use super::qdot::{quantize_activations_impl, QK};
-use super::quant::{dequantize_q4_0, dequantize_q4_k, dequantize_q6_k, dequantize_q8_0};
+use super::quant::{dequantize_q4_0, dequantize_q4_k, dequantize_q5_k, dequantize_q6_k, dequantize_q8_0};
 use rayon::prelude::*;
 use rllm_core::dtype::DType;
 
@@ -41,6 +42,7 @@ pub fn packed_dtype(dtype: DType) -> Option<DType> {
         DType::Q8_0 => DType::Q8_0x8,
         DType::Q4_0 => DType::Q4_0x8,
         DType::Q4_K => DType::Q4_Kx8,
+        DType::Q5_K => DType::Q5_Kx8,
         DType::Q6_K => DType::Q6_Kx8,
         _ => return None,
     })
@@ -52,6 +54,7 @@ fn source_dtype(dtype: DType) -> DType {
         DType::Q8_0x8 => DType::Q8_0,
         DType::Q4_0x8 => DType::Q4_0,
         DType::Q4_Kx8 => DType::Q4_K,
+        DType::Q5_Kx8 => DType::Q5_K,
         DType::Q6_Kx8 => DType::Q6_K,
         other => panic!("{other} is not an 8-row tile layout"),
     }
@@ -98,7 +101,7 @@ fn convert_block(src_dtype: DType, grp: &mut [u8], blk: &mut [u8], r: usize, pac
             let n_chunks = if src_dtype == DType::Q8_0 { 8 } else { 4 };
             chunks(&mut grp[16..], &mut blk[2..], r, n_chunks, pack);
         }
-        DType::Q4_K => {
+        DType::Q4_K | DType::Q5_K => {
             copy(grp, blk, 2 * r..2 * r + 2, 0..2);
             copy(grp, blk, 16 + 2 * r..16 + 2 * r + 2, 2..4);
             if pack {
@@ -112,7 +115,11 @@ fn convert_block(src_dtype: DType, grp: &mut [u8], blk: &mut [u8], r: usize, pac
                 let mn: [u8; 8] = std::array::from_fn(|j| grp[96 + 8 * j + r]);
                 blk[4..16].copy_from_slice(&encode_q4_k_scales(&sc, &mn));
             }
-            chunks(&mut grp[160..], &mut blk[16..], r, 32, pack);
+            let q5 = src_dtype == DType::Q5_K;
+            chunks(&mut grp[160..], &mut blk[if q5 { 48 } else { 16 }..], r, 32, pack);
+            if q5 {
+                chunks(&mut grp[1184..], &mut blk[16..48], r, 8, pack);
+            }
         }
         DType::Q6_K => {
             copy(grp, blk, 2 * r..2 * r + 2, 208..210);
@@ -133,7 +140,7 @@ fn geometry(src_dtype: DType) -> (usize, usize, usize) {
     (bv, bb, packed)
 }
 
-/// Repacks a row-major `Q8_0`, `Q4_0`, `Q4_K` or `Q6_K` matrix (`n % 8 == 0`, `k` a
+/// Repacks a row-major `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K` or `Q6_K` matrix (`n % 8 == 0`, `k` a
 /// multiple of the block) into the 8-row layout. Returns the packed dtype and bytes.
 pub fn pack(dtype: DType, src: &[u8], n: usize, k: usize) -> (DType, Vec<u8>) {
     let (bv, bb, pb) = geometry(dtype);
@@ -188,6 +195,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], k: usize, row: usize, out: &mut 
         DType::Q8_0 => dequantize_q8_0(&tmp, out),
         DType::Q4_0 => dequantize_q4_0(&tmp, out),
         DType::Q4_K => dequantize_q4_k(&tmp, out),
+        DType::Q5_K => dequantize_q5_k(&tmp, out),
         _ => dequantize_q6_k(&tmp, out),
     }
 }
@@ -308,10 +316,14 @@ unsafe fn kernel<const R: usize>(
         (DType::Q4_0x8, Acts::Q8(a), AvxVnni) => vnni::tile_q4_0x8_vex::<R>(grp, a, rows, nb, res),
         (DType::Q4_0x8, Acts::Q8(a), Vnni256) => vnni::tile_q4_0x8::<R>(grp, a, rows, nb, res),
         (DType::Q4_0x8, Acts::Q8(a), Vnni512) => vnni::tile_q4_0x8_z::<R>(grp, a, rows, nb, res),
-        (DType::Q4_Kx8, Acts::K(a), Avx2) => x86::tile_q4_kx8::<R>(grp, a, rows, nb, res),
+        (DType::Q4_Kx8, Acts::K(a), Avx2) => x86::tile_q45_kx8::<false, R>(grp, a, rows, nb, res),
         (DType::Q4_Kx8, Acts::K(a), AvxVnni) => vnni::tile_q4_kx8_vex::<R>(grp, a, rows, nb, res),
         (DType::Q4_Kx8, Acts::K(a), Vnni256) => vnni::tile_q4_kx8::<R>(grp, a, rows, nb, res),
-        (DType::Q4_Kx8, Acts::K(a), Vnni512) => vnni::tile_q4_kx8_z::<R>(grp, a, rows, nb, res),
+        (DType::Q4_Kx8, Acts::K(a), Vnni512) => vnni::tile_q45_kx8_z::<false, R>(grp, a, rows, nb, res),
+        (DType::Q5_Kx8, Acts::K(a), Avx2) => x86::tile_q45_kx8::<true, R>(grp, a, rows, nb, res),
+        (DType::Q5_Kx8, Acts::K(a), AvxVnni) => vnni::tile_q5_kx8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q5_Kx8, Acts::K(a), Vnni256) => vnni::tile_q5_kx8::<R>(grp, a, rows, nb, res),
+        (DType::Q5_Kx8, Acts::K(a), Vnni512) => vnni::tile_q45_kx8_z::<true, R>(grp, a, rows, nb, res),
         (DType::Q6_Kx8, Acts::K(a), Avx2) => x86::tile_q6_kx8::<R>(grp, a, rows, nb, res),
         (DType::Q6_Kx8, Acts::K(a), AvxVnni) => vnni::tile_q6_kx8_vex::<R>(grp, a, rows, nb, res),
         (DType::Q6_Kx8, Acts::K(a), Vnni256) => vnni::tile_q6_kx8::<R>(grp, a, rows, nb, res),
@@ -341,6 +353,7 @@ mod tests {
             DType::Q8_0 => quantize_f32_to_q8_0(wf, &mut w),
             DType::Q4_0 => quantize_f32_to_q4_0(wf, &mut w),
             DType::Q4_K => w = crate::ops::quant::quantize_f32_to_q4_k(wf),
+            DType::Q5_K => w = crate::ops::quant::quantize_f32_to_q5_k(wf),
             _ => w = crate::ops::quant::quantize_f32_to_q6_k(wf),
         }
         w
@@ -350,7 +363,7 @@ mod tests {
     fn pack_round_trips_and_rows_dequantize() {
         let (n, k) = (24, 512);
         let wf = data(n * k, 3);
-        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K] {
+        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K] {
             let w = weights(dtype, &wf);
             let (packed, p) = pack(dtype, &w, n, k);
             assert_eq!(p.len(), packed.storage_bytes(n * k));
@@ -381,6 +394,7 @@ mod tests {
             (DType::Q8_0, QFormat::Q8_0),
             (DType::Q4_0, QFormat::Q4_0),
             (DType::Q4_K, QFormat::Q4K),
+            (DType::Q5_K, QFormat::Q5K),
             (DType::Q6_K, QFormat::Q6K),
         ] {
             let w = weights(dtype, &wf);
@@ -431,10 +445,10 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn random_group(dtype: DType, nb: usize, next: &mut impl FnMut() -> u32) -> Vec<u8> {
         let (_, _, pb) = geometry(source_dtype(dtype));
-        // Bytes of f16 scales at the start of each 8-row block; then Q4_K's sub-block
+        // Bytes of f16 scales at the start of each 8-row block; then Q4_K's and Q5_K's sub-block
         // scales and mins are 6-bit values.
         let (scales, six_bit) = match dtype {
-            DType::Q4_Kx8 => (32, 128),
+            DType::Q4_Kx8 | DType::Q5_Kx8 => (32, 128),
             _ => (16, 0),
         };
         let mut g: Vec<u8> = (0..GROUP * nb * pb).map(|_| (next() >> 13) as u8).collect();
@@ -476,8 +490,14 @@ mod tests {
             unsafe { kernel::<R>(isa, dt, g, a, rows, nb, &mut out) };
             out.iter().flatten().map(|v| v.to_bits()).collect()
         }
-        for dtype in [DType::Q8_0x8, DType::Q4_0x8, DType::Q4_Kx8, DType::Q6_Kx8] {
-            let k_quant = matches!(dtype, DType::Q4_Kx8 | DType::Q6_Kx8);
+        for dtype in [
+            DType::Q8_0x8,
+            DType::Q4_0x8,
+            DType::Q4_Kx8,
+            DType::Q5_Kx8,
+            DType::Q6_Kx8,
+        ] {
+            let k_quant = matches!(dtype, DType::Q4_Kx8 | DType::Q5_Kx8 | DType::Q6_Kx8);
             for nb in [1, 2, 3] {
                 for round in 0..20 {
                     let g = random_group(dtype, nb, &mut next);
@@ -526,6 +546,60 @@ mod tests {
         }
     }
 
+    /// Largest weights and activations, all of one sign: the 16-bit sums of the AVX2
+    /// kernels must not saturate or wrap. Random blocks never get near the limit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn extreme_values_match_row_major_kernels() {
+        use crate::ops::qdot::{linear_quantized, QFormat};
+        let k = 256;
+        for (dtype, fmt) in [
+            (DType::Q8_0x8, QFormat::Q8_0),
+            (DType::Q4_0x8, QFormat::Q4_0),
+            (DType::Q4_Kx8, QFormat::Q4K),
+            (DType::Q5_Kx8, QFormat::Q5K),
+            (DType::Q6_Kx8, QFormat::Q6K),
+        ] {
+            let (bv, _, pb) = geometry(source_dtype(dtype));
+            for fill in [0x00u8, 0x7F, 0x81, 0xFF] {
+                let mut s = 7u32;
+                let mut g = random_group(dtype, k / bv, &mut || {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    s >> 4
+                });
+                let header = match dtype {
+                    DType::Q8_0x8 | DType::Q4_0x8 => 16,
+                    DType::Q6_Kx8 => 144,
+                    _ => 160,
+                };
+                g.chunks_exact_mut(GROUP * pb).for_each(|b| b[header..].fill(fill));
+                let (_, w) = unpack(dtype, &g, GROUP, k);
+                for x in [vec![1f32; k], vec![-1f32; k]] {
+                    let mut want = [0f32; GROUP];
+                    linear_quantized(fmt, &w, &x, &mut want, 1, GROUP, k);
+                    let a = match dtype {
+                        DType::Q8_0x8 | DType::Q4_0x8 => {
+                            Acts::Q8(quantize_activations_impl(&x, dtype == DType::Q4_0x8))
+                        }
+                        _ => Acts::K(quantize_q8_k(&x)),
+                    };
+                    for isa in available_isas() {
+                        let mut got = [[0f32; GROUP]; 1];
+                        // SAFETY: `isa` comes from `available_isas`.
+                        unsafe { kernel::<1>(isa, dtype, &g, &a, [0], k / bv, &mut got) };
+                        for (g, w) in got[0].iter().zip(&want) {
+                            assert!(
+                                (g - w).abs() <= 1e-4 * w.abs().max(1.0),
+                                "{dtype} {isa:?} fill={fill:#x} x={}: {g} vs {w}",
+                                x[0]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Single-thread speed of each kernel set on in-cache weights, interleaved:
     /// `cargo test --release -p rllm-backend-cpu --lib tile_kernel_bench -- --ignored --nocapture`
     #[cfg(target_arch = "x86_64")]
@@ -550,7 +624,7 @@ mod tests {
         }
         let (n, k) = (128, 2048);
         let (wf, x) = (data(n * k, 1), data(4 * k, 2));
-        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K] {
+        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K] {
             let (packed, w) = pack(dtype, &weights(dtype, &wf), n, k);
             let a = match packed {
                 DType::Q8_0x8 | DType::Q4_0x8 => Acts::Q8(quantize_activations_impl(&x, packed == DType::Q4_0x8)),

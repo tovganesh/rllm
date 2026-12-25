@@ -21,7 +21,7 @@
 
 use super::kdot::{Q8KActivations, Q6_K_BYTES, QK_K};
 use super::qdot::{Q8Activations, QK};
-use super::x86::bcast4;
+use super::x86::{bcast4, q45_values};
 use std::arch::x86_64::*;
 
 const Q8_0_BYTES: usize = 34;
@@ -81,7 +81,8 @@ macro_rules! encodings {
 }
 encodings!(q8_0x8, Q8Activations, tile_q8_0x8, tile_q8_0x8_vex, "tile_q8_0x8");
 encodings!(q4_0x8, Q8Activations, tile_q4_0x8, tile_q4_0x8_vex, "tile_q4_0x8");
-encodings!(q4_kx8, Q8KActivations, tile_q4_kx8, tile_q4_kx8_vex, "tile_q4_kx8");
+encodings!(q4_kx8, Q8KActivations, tile_q4_kx8, tile_q4_kx8_vex, "tile_q45_kx8");
+encodings!(q5_kx8, Q8KActivations, tile_q5_kx8, tile_q5_kx8_vex, "tile_q45_kx8");
 encodings!(q6_kx8, Q8KActivations, tile_q6_kx8, tile_q6_kx8_vex, "tile_q6_kx8");
 
 /// Eight per-row bytes at `p` as 32-bit lanes (row `r` in lane `r`), unsigned or signed.
@@ -175,46 +176,63 @@ unsafe fn q4_0x8<D: Dpbusd, const R: usize>(
     }
 }
 
-/// Body of [`tile_q4_kx8`] / [`tile_q4_kx8_vex`].
+/// Adds sub-blocks `2j` and `2j + 1` of a `Q4_Kx8` / `Q5_Kx8` super-block, times their
+/// scales, to each activation row's `isum`. `ap` points at the rows' super-blocks.
 #[inline(always)]
-unsafe fn q4_kx8<D: Dpbusd, const R: usize>(
+unsafe fn q45_sub_blocks<D: Dpbusd, const Q5: bool, const R: usize>(
+    blk: *const u8,
+    j: usize,
+    ap: &[*const i8; R],
+    isum: &mut [__m256i; R],
+) {
+    let mut lo32 = [_mm256_setzero_si256(); R];
+    let mut hi32 = [_mm256_setzero_si256(); R];
+    for t in 0..8 {
+        let (lo, hi) = q45_values::<Q5>(blk, j, t);
+        for r in 0..R {
+            let ap = ap[r].add(64 * j + 4 * t);
+            lo32[r] = D::dp(lo32[r], lo, bcast4(ap));
+            hi32[r] = D::dp(hi32[r], hi, bcast4(ap.add(32)));
+        }
+    }
+    let sc_lo = rows_u8_i32(blk.add(32 + 16 * j));
+    let sc_hi = rows_u8_i32(blk.add(40 + 16 * j));
+    for r in 0..R {
+        let s = _mm256_add_epi32(_mm256_mullo_epi32(lo32[r], sc_lo), _mm256_mullo_epi32(hi32[r], sc_hi));
+        isum[r] = _mm256_add_epi32(isum[r], s);
+    }
+}
+
+/// `Q4_Kx8` (`Q5 = false`) or `Q5_Kx8`.
+#[inline(always)]
+unsafe fn q45_kx8<D: Dpbusd, const Q5: bool, const R: usize>(
     grp: &[u8],
     a: &Q8KActivations,
     rows: [usize; R],
     nb: usize,
     out: &mut [[f32; 8]; R],
 ) {
-    const SB: usize = 8 * 148;
-    assert!(grp.len() >= nb * SB);
+    let sb = 8 * if Q5 { 180 } else { 148 };
+    assert!(grp.len() >= nb * sb);
     for &r in &rows {
         assert!(a.qs.len() >= (r + 1) * nb * QK_K && a.d.len() >= (r + 1) * nb && a.bsums.len() >= (r + 1) * nb * 16);
     }
-    let m4 = _mm256_set1_epi8(0x0F);
     let mut acc = [_mm256_setzero_ps(); R];
     for b in 0..nb {
-        let blk = grp.as_ptr().add(b * SB);
+        let blk = grp.as_ptr().add(b * sb);
         let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
         let dmw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
         let mut isum = [_mm256_setzero_si256(); R];
-        // Sub-blocks 2j (low nibbles of chunks 8j..8j + 8) and 2j + 1 (high nibbles).
-        for j in 0..4 {
-            let mut lo32 = [_mm256_setzero_si256(); R];
-            let mut hi32 = [_mm256_setzero_si256(); R];
-            for t in 0..8 {
-                let w = _mm256_loadu_si256(blk.add(160 + 32 * (8 * j + t)) as *const __m256i);
-                let lo = _mm256_and_si256(w, m4);
-                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
-                for r in 0..R {
-                    let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 64 * j + 4 * t);
-                    lo32[r] = D::dp(lo32[r], lo, bcast4(ap));
-                    hi32[r] = D::dp(hi32[r], hi, bcast4(ap.add(32)));
-                }
-            }
-            let sc_lo = rows_u8_i32(blk.add(32 + 16 * j));
-            let sc_hi = rows_u8_i32(blk.add(40 + 16 * j));
-            for r in 0..R {
-                let s = _mm256_add_epi32(_mm256_mullo_epi32(lo32[r], sc_lo), _mm256_mullo_epi32(hi32[r], sc_hi));
-                isum[r] = _mm256_add_epi32(isum[r], s);
+        let ap: [*const i8; R] = rows.map(|r| a.qs.as_ptr().add((r * nb + b) * QK_K));
+        if Q5 {
+            // Literal `j`, so that the fifth bits' shift counts are constants.
+            q45_sub_blocks::<D, Q5, R>(blk, 0, &ap, &mut isum);
+            q45_sub_blocks::<D, Q5, R>(blk, 1, &ap, &mut isum);
+            q45_sub_blocks::<D, Q5, R>(blk, 2, &ap, &mut isum);
+            q45_sub_blocks::<D, Q5, R>(blk, 3, &ap, &mut isum);
+        } else {
+            for j in 0..4 {
+                q45_sub_blocks::<D, Q5, R>(blk, j, &ap, &mut isum);
             }
         }
         // Σ_sb min[sb][row] · (sum of the sub-block's activations), two sub-blocks per madd.
@@ -241,6 +259,30 @@ unsafe fn q4_kx8<D: Dpbusd, const R: usize>(
     for r in 0..R {
         _mm256_storeu_ps(out[r].as_mut_ptr(), acc[r]);
     }
+}
+
+/// Body of [`tile_q4_kx8`] / [`tile_q4_kx8_vex`].
+#[inline(always)]
+unsafe fn q4_kx8<D: Dpbusd, const R: usize>(
+    grp: &[u8],
+    a: &Q8KActivations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    q45_kx8::<D, false, R>(grp, a, rows, nb, out)
+}
+
+/// Body of [`tile_q5_kx8`] / [`tile_q5_kx8_vex`].
+#[inline(always)]
+unsafe fn q5_kx8<D: Dpbusd, const R: usize>(
+    grp: &[u8],
+    a: &Q8KActivations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    q45_kx8::<D, true, R>(grp, a, rows, nb, out)
 }
 
 /// Body of [`tile_q6_kx8`] / [`tile_q6_kx8_vex`].
@@ -451,48 +493,89 @@ pub unsafe fn tile_q4_0x8_z<const R: usize>(
     }
 }
 
+/// [`q45_values`] for the interleaved chunks `t` and `t + 1`.
+#[inline(always)]
+unsafe fn q45_values_z<const Q5: bool>(blk: *const u8, j: usize, t: usize) -> (__m512i, __m512i) {
+    let m4 = _mm512_set1_epi8(0x0F);
+    let w = load2(blk.add(160 + 32 * (8 * j + t)));
+    let lo = _mm512_and_si512(w, m4);
+    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(w), m4);
+    if !Q5 {
+        return (lo, hi);
+    }
+    let m16 = _mm512_set1_epi8(0x10);
+    let qh = load2(blk.add(1184 + 32 * t));
+    let (fl, fh) = match j {
+        0 => (_mm512_slli_epi16::<4>(qh), _mm512_slli_epi16::<3>(qh)),
+        1 => (_mm512_slli_epi16::<2>(qh), _mm512_slli_epi16::<1>(qh)),
+        2 => (qh, _mm512_srli_epi16::<1>(qh)),
+        _ => (_mm512_srli_epi16::<2>(qh), _mm512_srli_epi16::<3>(qh)),
+    };
+    (
+        _mm512_or_si512(lo, _mm512_and_si512(fl, m16)),
+        _mm512_or_si512(hi, _mm512_and_si512(fh, m16)),
+    )
+}
+
+/// 512-bit [`q45_sub_blocks`].
+#[inline(always)]
+unsafe fn q45_sub_blocks_z<const Q5: bool, const R: usize>(
+    blk: *const u8,
+    j: usize,
+    ap: &[*const i8; R],
+    isum: &mut [__m256i; R],
+) {
+    let mut lo32 = [_mm512_setzero_si512(); R];
+    let mut hi32 = [_mm512_setzero_si512(); R];
+    for t in (0..8).step_by(2) {
+        let (lo, hi) = q45_values_z::<Q5>(blk, j, t);
+        for r in 0..R {
+            let ap = ap[r].add(64 * j + 4 * t);
+            lo32[r] = _mm512_dpbusd_epi32(lo32[r], lo, act2(ap));
+            hi32[r] = _mm512_dpbusd_epi32(hi32[r], hi, act2(ap.add(32)));
+        }
+    }
+    let sc_lo = rows_u8_i32(blk.add(32 + 16 * j));
+    let sc_hi = rows_u8_i32(blk.add(40 + 16 * j));
+    for r in 0..R {
+        let s = _mm256_add_epi32(
+            _mm256_mullo_epi32(fold(lo32[r]), sc_lo),
+            _mm256_mullo_epi32(fold(hi32[r]), sc_hi),
+        );
+        isum[r] = _mm256_add_epi32(isum[r], s);
+    }
+}
+
 /// [`tile_q4_kx8`] on 512-bit registers.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub unsafe fn tile_q4_kx8_z<const R: usize>(
+pub unsafe fn tile_q45_kx8_z<const Q5: bool, const R: usize>(
     grp: &[u8],
     a: &Q8KActivations,
     rows: [usize; R],
     nb: usize,
     out: &mut [[f32; 8]; R],
 ) {
-    const SB: usize = 8 * 148;
-    assert!(grp.len() >= nb * SB);
+    let sb = 8 * if Q5 { 180 } else { 148 };
+    assert!(grp.len() >= nb * sb);
     for &r in &rows {
         assert!(a.qs.len() >= (r + 1) * nb * QK_K && a.d.len() >= (r + 1) * nb && a.bsums.len() >= (r + 1) * nb * 16);
     }
-    let m4 = _mm512_set1_epi8(0x0F);
     let mut acc = [_mm256_setzero_ps(); R];
     for b in 0..nb {
-        let blk = grp.as_ptr().add(b * SB);
+        let blk = grp.as_ptr().add(b * sb);
         let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
         let dmw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
         let mut isum = [_mm256_setzero_si256(); R];
-        for j in 0..4 {
-            let mut lo32 = [_mm512_setzero_si512(); R];
-            let mut hi32 = [_mm512_setzero_si512(); R];
-            for t in (0..8).step_by(2) {
-                let w = load2(blk.add(160 + 32 * (8 * j + t)));
-                let lo = _mm512_and_si512(w, m4);
-                let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(w), m4);
-                for r in 0..R {
-                    let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 64 * j + 4 * t);
-                    lo32[r] = _mm512_dpbusd_epi32(lo32[r], lo, act2(ap));
-                    hi32[r] = _mm512_dpbusd_epi32(hi32[r], hi, act2(ap.add(32)));
-                }
-            }
-            let sc_lo = rows_u8_i32(blk.add(32 + 16 * j));
-            let sc_hi = rows_u8_i32(blk.add(40 + 16 * j));
-            for r in 0..R {
-                let s = _mm256_add_epi32(
-                    _mm256_mullo_epi32(fold(lo32[r]), sc_lo),
-                    _mm256_mullo_epi32(fold(hi32[r]), sc_hi),
-                );
-                isum[r] = _mm256_add_epi32(isum[r], s);
+        let ap: [*const i8; R] = rows.map(|r| a.qs.as_ptr().add((r * nb + b) * QK_K));
+        if Q5 {
+            // Literal `j`, so that the fifth bits' shift counts are constants.
+            q45_sub_blocks_z::<Q5, R>(blk, 0, &ap, &mut isum);
+            q45_sub_blocks_z::<Q5, R>(blk, 1, &ap, &mut isum);
+            q45_sub_blocks_z::<Q5, R>(blk, 2, &ap, &mut isum);
+            q45_sub_blocks_z::<Q5, R>(blk, 3, &ap, &mut isum);
+        } else {
+            for j in 0..4 {
+                q45_sub_blocks_z::<Q5, R>(blk, j, &ap, &mut isum);
             }
         }
         let mut mn = [_mm256_setzero_si256(); 4];
