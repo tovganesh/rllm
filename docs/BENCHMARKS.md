@@ -401,6 +401,35 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**Decode threads on Intel hybrid CPUs (Windows)**
+
+rllm used every logical processor for decode on Windows. On an i9-13900H (6 P-cores with SMT and 8 E-cores, 20 logical processors) that was the slowest setting measured. Each decode step waits for every worker, and with 20 workers some share a core or are preempted. `threads.rs` now reads the core types from Windows and sizes the decode pool as on Apple Silicon: the P-cores (6), plus up to as many E-cores for models at least 1024 wide (12). The Rayon pool, used for prompts, still has every logical processor.
+
+Old default against new default, 8 paired rounds in alternating order. Tokens/s are medians, and the change is the median of the per-round changes. Other programs were using about 15% of the CPU:
+
+| model | prompt (pp128) | decode (tg32) |
+| --- | ---: | ---: |
+| SmolLM2 Q8_0 | 500 → 561 (+12%) | 84 → 172 (**+106%**) |
+| 1B Q8_0 | 181 → 176 (−2%) | 21.5 → 31.0 (**+45%**) |
+| 1B Q4_K_M | 262 → 256 (−5%) | 29.9 → 46.4 (**+61%**) |
+| 1B Q4_0 | 198 → 196 (−1%) | 28.2 → 49.7 (**+73%**) |
+
+Decode is faster in every round on every model. 1B prompts are 1–5% slower in most rounds; the cause has not been found.
+
+- **Tried and dropped:** sizing the Rayon pool to the P-cores as well, as on Apple Silicon. It made 1B Q4_K_M prompts 8% slower (14 paired rounds).
+- **Other counts:** in a sweep on SmolLM2, 8–14 decode threads were 6–17% faster than the new default on a quieter machine, but fell to 13–21 tok/s against 55–66 when the machine was busy.
+
+Against llama.cpp (tag b12359), each at its own default (llama.cpp: 14 threads), 2 repetitions:
+
+| model | pp128 | pp512 | tg128 |
+| --- | ---: | ---: | ---: |
+| SmolLM2 Q8_0 | 0.90x | 0.58x | 1.64x |
+| 1B Q8_0 | 1.15x | 1.29x | 1.12x |
+| 1B Q4_K_M | 0.87x | 0.79x | 1.43x |
+| 1B Q4_0 | 0.82x | 0.77x | 2.07x |
+
+The decode lead is over llama.cpp's default, not its best setting: with 6 threads pinned to the P-cores it decoded 1B Q4_K_M at 39 tok/s and Q4_0 at 50, close to rllm's default here (43 and 47).
+
 **x86_64 AVX-VNNI tile kernels for client CPUs**
 
 Intel client CPUs since Alder Lake have no AVX-512, but they do have AVX-VNNI, the VEX encoding of 256-bit `vpdpbusd`. The 256-bit kernels in `ops/x86_vnni.rs` now have one body compiled for both encodings, and CPUs with only AVX-VNNI use the new `*_vex` versions instead of the AVX2 kernels. `RLLM_NO_VNNI=1` forces AVX2.
