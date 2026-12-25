@@ -151,7 +151,13 @@ impl Backend for CpuBackend {
         let fmt = QFormat::from_dtype(dtype);
         let tiled = matches!(
             dtype,
-            DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_Kx8 | DType::Q5_Kx8 | DType::Q6_Kx8
+            DType::Q8_0x8
+                | DType::Q4_0x8
+                | DType::Q4_1x8
+                | DType::Q5_1x8
+                | DType::Q4_Kx8
+                | DType::Q5_Kx8
+                | DType::Q6_Kx8
         );
         if fmt.is_none() && !tiled && !matches!(dtype, DType::Q4_0x4 | DType::F16) {
             return Err(RllmError::UnsupportedOp {
@@ -258,11 +264,8 @@ impl Backend for CpuBackend {
     /// Repacks `Q4_0` matrices with a multiple of 4 rows into interleaved `Q4_0x4`
     /// (aarch64), expands `Q5_0` losslessly to `Q8_0` (the SDOT Q8_0 kernel is ~1.75x
     /// faster than unpacking 5-bit values on an M4, at 34 instead of 22 bytes per block),
-    /// and on x86_64 with AVX2 repacks `Q8_0` / `Q4_0` / `Q4_K` / `Q5_K` / `Q6_K` matrices with
-    /// a multiple of 8 rows into the 8-row tile layouts (see [`crate::ops::tiles`]).
-    /// `Q4_1` and `Q5_1` have no tile layout: there they are requantized to
-    /// `Q8_0` and tiled (as the loader did before they had kernels); elsewhere they stay
-    /// native.
+    /// and on x86_64 with AVX2 repacks matrices with a multiple of 8 rows into the
+    /// 8-row tile layouts (see [`crate::ops::tiles`]; `Q5_0` as `Q8_0`).
     fn pack_weight(&self, w: &Tensor) -> Result<Option<Tensor>> {
         let dims = w.dims();
         if dims.len() != 2 || !dims[1].is_multiple_of(32) {
@@ -288,12 +291,11 @@ impl Backend for CpuBackend {
                     && dims[0].is_multiple_of(tiles::GROUP)
                     && dims[1].is_multiple_of(w.dtype().block_info().map_or(1, |b| b.0)) =>
             {
-                let (src_dtype, src) = match w.dtype() {
-                    DType::Q5_0 => (DType::Q8_0, q5_0_to_q8_0(bytes()?)),
-                    DType::Q4_1 | DType::Q5_1 => (DType::Q8_0, requantize_to_q8_0(w.dtype(), bytes()?)?),
-                    d => (d, bytes()?.to_vec()),
-                };
-                tiles::pack(src_dtype, &src, dims[0], dims[1])
+                if w.dtype() == DType::Q5_0 {
+                    tiles::pack(DType::Q8_0, &q5_0_to_q8_0(bytes()?), dims[0], dims[1])
+                } else {
+                    tiles::pack(w.dtype(), bytes()?, dims[0], dims[1])
+                }
             }
             DType::Q5_0 => (DType::Q8_0, q5_0_to_q8_0(bytes()?)),
             _ => return Ok(None),
@@ -436,7 +438,13 @@ impl Backend for CpuBackend {
                     dequantize_q4_0x4_row(bytes, hidden_dim, id as usize, dst);
                 }
             }
-            dtype @ (DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_Kx8 | DType::Q5_Kx8 | DType::Q6_Kx8) => {
+            dtype @ (DType::Q8_0x8
+            | DType::Q4_0x8
+            | DType::Q4_1x8
+            | DType::Q5_1x8
+            | DType::Q4_Kx8
+            | DType::Q5_Kx8
+            | DType::Q6_Kx8) => {
                 let bytes = &table.storage().as_cpu()?.as_bytes()[table.offset()..];
                 for (dst, &id) in out_slice.chunks_exact_mut(hidden_dim).zip(ids) {
                     tiles::dequantize_row(dtype, bytes, hidden_dim, id as usize, dst);
@@ -618,16 +626,4 @@ fn kv_data(t: &Tensor) -> Result<KvData<'_>> {
             })
         }
     })
-}
-
-/// Dequantizes `src` (row-major `dtype` blocks) and requantizes it to `Q8_0`.
-fn requantize_to_q8_0(dtype: DType, src: &[u8]) -> Result<Vec<u8>> {
-    let (bv, bb) = dtype
-        .block_info()
-        .ok_or_else(|| RllmError::BackendError(format!("{dtype} is not a block format")))?;
-    let mut f = vec![0f32; src.len() / bb * bv];
-    crate::ops::quant::dequantize_into(dtype, src, &mut f)?;
-    let mut out = vec![0u8; DType::Q8_0.storage_bytes(f.len())];
-    crate::ops::quant::quantize_f32_to_q8_0(&f, &mut out);
-    Ok(out)
 }

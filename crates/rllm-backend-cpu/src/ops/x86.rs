@@ -14,6 +14,7 @@
 
 use super::kdot::{Q8KActivations, Q6_K_BYTES, QK_K};
 use super::qdot::{Q8Activations, QK};
+use super::qx1::{Q4_1_BYTES, Q5_1_BYTES};
 use half::f16;
 use std::arch::x86_64::*;
 
@@ -733,6 +734,98 @@ pub unsafe fn tile_q4_0x8<const R: usize>(
     }
 }
 
+/// Weight values of nibble chunk `c` of a `Q4_1x8` / `Q5_1x8` block: values `4c..4c + 4` (low
+/// nibbles) and `16 + 4c..` (high) of each row, with `Q5_1`'s fifth bits from `qh`.
+#[inline(always)]
+pub(super) unsafe fn qx1_values<const Q5: bool>(blk: *const u8, qh: __m256i, c: usize) -> (__m256i, __m256i) {
+    let m4 = _mm256_set1_epi8(0x0F);
+    let w = _mm256_loadu_si256(blk.add(32 + 32 * c) as *const __m256i);
+    let lo = _mm256_and_si256(w, m4);
+    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
+    if !Q5 {
+        return (lo, hi);
+    }
+    let (fl, fh) = q5_fifth(qh, c);
+    (_mm256_or_si256(lo, fl), _mm256_or_si256(hi, fh))
+}
+
+/// Adds nibble chunk `c` of a `Q4_1x8` / `Q5_1x8` block to each activation row's 16-bit sums.
+/// `ap` points at the rows' blocks.
+#[inline(always)]
+unsafe fn qx1_chunk<const Q5: bool, const R: usize>(
+    blk: *const u8,
+    qh: __m256i,
+    c: usize,
+    ap: &[*const i8; R],
+    s16: &mut [__m256i; R],
+) {
+    let (lo, hi) = qx1_values::<Q5>(blk, qh, c);
+    for r in 0..R {
+        let ap = ap[r].add(4 * c);
+        let p = _mm256_add_epi16(
+            _mm256_maddubs_epi16(lo, bcast4(ap)),
+            _mm256_maddubs_epi16(hi, bcast4(ap.add(16))),
+        );
+        s16[r] = _mm256_add_epi16(s16[r], p);
+    }
+}
+
+/// As [`tile_q4_0x8`] for `Q4_1x8` (`Q5 = false`) or `Q5_1x8`, whose rows have an offset `m`
+/// per block: `d_a · (d_w · Σ q·a + m_w · Σ a)`; `a` must carry per-block sums. The 16-bit
+/// sums hold a whole block of 4-bit values (8 · 2 · 15 · 127 = 30,480) but only half of one
+/// of 5-bit values (4 · 2 · 31 · 127 = 31,496).
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn tile_qx1x8<const Q5: bool, const R: usize>(
+    grp: &[u8],
+    a: &Q8Activations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    let bytes = 8 * if Q5 { Q5_1_BYTES } else { Q4_1_BYTES };
+    assert!(grp.len() >= nb * bytes);
+    for &r in &rows {
+        assert!(a.qs.len() >= (r + 1) * nb * QK && a.dsum.len() >= 2 * (r + 1) * nb);
+    }
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); R];
+    for b in 0..nb {
+        let blk = grp.as_ptr().add(b * bytes);
+        let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
+        let mw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
+        let ap: [*const i8; R] = rows.map(|r| a.qs.as_ptr().add((r * nb + b) * QK));
+        let mut s16 = [_mm256_setzero_si256(); R];
+        let mut isum = [_mm256_setzero_si256(); R];
+        // Literal `c`, so that the fifth bits' shift counts are constants.
+        let qh = if Q5 {
+            _mm256_loadu_si256(blk.add(160) as *const __m256i)
+        } else {
+            _mm256_setzero_si256()
+        };
+        qx1_chunk::<Q5, R>(blk, qh, 0, &ap, &mut s16);
+        qx1_chunk::<Q5, R>(blk, qh, 1, &ap, &mut s16);
+        if Q5 {
+            for r in 0..R {
+                isum[r] = _mm256_madd_epi16(s16[r], ones);
+                s16[r] = _mm256_setzero_si256();
+            }
+        }
+        qx1_chunk::<Q5, R>(blk, qh, 2, &ap, &mut s16);
+        qx1_chunk::<Q5, R>(blk, qh, 3, &ap, &mut s16);
+        for r in 0..R {
+            let s = _mm256_add_epi32(isum[r], _mm256_madd_epi16(s16[r], ones));
+            // `[d_a, d_a · Σ a]` of the block.
+            let ds = a.dsum.as_ptr().add(2 * (rows[r] * nb + b));
+            let d = _mm256_mul_ps(dw, _mm256_broadcast_ss(&*ds));
+            acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s), acc[r]);
+            acc[r] = _mm256_fmadd_ps(mw, _mm256_broadcast_ss(&*ds.add(1)), acc[r]);
+        }
+    }
+    for r in 0..R {
+        _mm256_storeu_ps(out[r].as_mut_ptr(), acc[r]);
+    }
+}
+
 /// 16-bit lanes `[v_r0, v_r0, v_r1, v_r1, ..]` from eight per-row bytes at `p` (the
 /// 16-bit pair sums of row `r` sit in 32-bit lane `r`), unsigned or signed.
 #[inline(always)]
@@ -752,8 +845,8 @@ pub(super) unsafe fn bcast4(p: *const i8) -> __m256i {
     _mm256_set1_epi32((p as *const i32).read_unaligned())
 }
 
-/// The fifth bits of sub-blocks `2j` and `2j + 1` (bits `2j` and `2j + 1` of `qh`), as 16
-/// in each byte.
+/// Bits `2j` and `2j + 1` of each byte of `qh`, as 16 in each byte: the fifth bits of `Q5_K`
+/// sub-blocks `2j` and `2j + 1`, or of `Q5_1x8` chunk `j`'s low and high nibbles.
 #[inline(always)]
 pub(super) unsafe fn q5_fifth(qh: __m256i, j: usize) -> (__m256i, __m256i) {
     let m16 = _mm256_set1_epi8(0x10);

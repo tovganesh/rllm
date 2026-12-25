@@ -8,8 +8,8 @@
 //! 8-row chunks are 32 bytes. Each has one body, compiled for two encodings
 //! ([`Dpbusd`]): AVX-512VL ([`Evex`], 32 vector registers for the per-row accumulators)
 //! and AVX-VNNI ([`Vex`], `*_vex`, 16 registers) for client CPUs without AVX-512 (Intel
-//! Alder Lake and later). Weights that are unsigned (Q4_0 / Q4_K nibbles, Q6_K's 6-bit
-//! values) go in the unsigned operand directly; Q8_0's signed weights take the
+//! Alder Lake and later). Weights that are unsigned (the 4- and 5-bit formats, Q6_K's
+//! 6-bit values) go in the unsigned operand directly; Q8_0's signed weights take the
 //! activations shifted to unsigned (`a + 128`) and subtract `128 · Σw` per block.
 //! Sub-block scales are applied with one `vpmulld` per sub-block.
 //!
@@ -21,7 +21,8 @@
 
 use super::kdot::{Q8KActivations, Q6_K_BYTES, QK_K};
 use super::qdot::{Q8Activations, QK};
-use super::x86::{bcast4, q45_values};
+use super::qx1::{Q4_1_BYTES, Q5_1_BYTES};
+use super::x86::{bcast4, q45_values, qx1_values};
 use std::arch::x86_64::*;
 
 const Q8_0_BYTES: usize = 34;
@@ -81,6 +82,8 @@ macro_rules! encodings {
 }
 encodings!(q8_0x8, Q8Activations, tile_q8_0x8, tile_q8_0x8_vex, "tile_q8_0x8");
 encodings!(q4_0x8, Q8Activations, tile_q4_0x8, tile_q4_0x8_vex, "tile_q4_0x8");
+encodings!(q4_1x8, Q8Activations, tile_q4_1x8, tile_q4_1x8_vex, "tile_qx1x8");
+encodings!(q5_1x8, Q8Activations, tile_q5_1x8, tile_q5_1x8_vex, "tile_qx1x8");
 encodings!(q4_kx8, Q8KActivations, tile_q4_kx8, tile_q4_kx8_vex, "tile_q45_kx8");
 encodings!(q5_kx8, Q8KActivations, tile_q5_kx8, tile_q5_kx8_vex, "tile_q45_kx8");
 encodings!(q6_kx8, Q8KActivations, tile_q6_kx8, tile_q6_kx8_vex, "tile_q6_kx8");
@@ -174,6 +177,91 @@ unsafe fn q4_0x8<D: Dpbusd, const R: usize>(
     for r in 0..R {
         _mm256_storeu_ps(out[r].as_mut_ptr(), acc[r]);
     }
+}
+
+/// Adds nibble chunk `c` of a `Q4_1x8` / `Q5_1x8` block to each activation row's `isum`.
+/// `ap` points at the rows' blocks.
+#[inline(always)]
+unsafe fn qx1_chunk<D: Dpbusd, const Q5: bool, const R: usize>(
+    blk: *const u8,
+    qh: __m256i,
+    c: usize,
+    ap: &[*const i8; R],
+    isum: &mut [__m256i; R],
+) {
+    let (lo, hi) = qx1_values::<Q5>(blk, qh, c);
+    for r in 0..R {
+        let ap = ap[r].add(4 * c);
+        isum[r] = D::dp(isum[r], lo, bcast4(ap));
+        isum[r] = D::dp(isum[r], hi, bcast4(ap.add(16)));
+    }
+}
+
+/// `Q4_1x8` (`Q5 = false`) or `Q5_1x8`; `a` must carry per-block sums.
+#[inline(always)]
+unsafe fn qx1x8<D: Dpbusd, const Q5: bool, const R: usize>(
+    grp: &[u8],
+    a: &Q8Activations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    let bytes = 8 * if Q5 { Q5_1_BYTES } else { Q4_1_BYTES };
+    assert!(grp.len() >= nb * bytes);
+    for &r in &rows {
+        assert!(a.qs.len() >= (r + 1) * nb * QK && a.dsum.len() >= 2 * (r + 1) * nb);
+    }
+    let mut acc = [_mm256_setzero_ps(); R];
+    for b in 0..nb {
+        let blk = grp.as_ptr().add(b * bytes);
+        let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
+        let mw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
+        let ap: [*const i8; R] = rows.map(|r| a.qs.as_ptr().add((r * nb + b) * QK));
+        let mut isum = [_mm256_setzero_si256(); R];
+        let qh = if Q5 {
+            _mm256_loadu_si256(blk.add(160) as *const __m256i)
+        } else {
+            _mm256_setzero_si256()
+        };
+        // Literal `c`, so that the fifth bits' shift counts are constants.
+        qx1_chunk::<D, Q5, R>(blk, qh, 0, &ap, &mut isum);
+        qx1_chunk::<D, Q5, R>(blk, qh, 1, &ap, &mut isum);
+        qx1_chunk::<D, Q5, R>(blk, qh, 2, &ap, &mut isum);
+        qx1_chunk::<D, Q5, R>(blk, qh, 3, &ap, &mut isum);
+        for r in 0..R {
+            let ds = a.dsum.as_ptr().add(2 * (rows[r] * nb + b));
+            let d = _mm256_mul_ps(dw, _mm256_broadcast_ss(&*ds));
+            acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(isum[r]), acc[r]);
+            acc[r] = _mm256_fmadd_ps(mw, _mm256_broadcast_ss(&*ds.add(1)), acc[r]);
+        }
+    }
+    for r in 0..R {
+        _mm256_storeu_ps(out[r].as_mut_ptr(), acc[r]);
+    }
+}
+
+/// Body of [`tile_q4_1x8`] / [`tile_q4_1x8_vex`].
+#[inline(always)]
+unsafe fn q4_1x8<D: Dpbusd, const R: usize>(
+    grp: &[u8],
+    a: &Q8Activations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    qx1x8::<D, false, R>(grp, a, rows, nb, out)
+}
+
+/// Body of [`tile_q5_1x8`] / [`tile_q5_1x8_vex`].
+#[inline(always)]
+unsafe fn q5_1x8<D: Dpbusd, const R: usize>(
+    grp: &[u8],
+    a: &Q8Activations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    qx1x8::<D, true, R>(grp, a, rows, nb, out)
 }
 
 /// Adds sub-blocks `2j` and `2j + 1` of a `Q4_Kx8` / `Q5_Kx8` super-block, times their
@@ -486,6 +574,66 @@ pub unsafe fn tile_q4_0x8_z<const R: usize>(
             let s = _mm256_sub_epi32(fold(isum[r]), _mm256_set1_epi32(8 * *a.sums.get_unchecked(blk_idx)));
             let d = _mm256_mul_ps(dw, _mm256_set1_ps(*a.d.get_unchecked(blk_idx)));
             acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s), acc[r]);
+        }
+    }
+    for r in 0..R {
+        _mm256_storeu_ps(out[r].as_mut_ptr(), acc[r]);
+    }
+}
+
+/// [`super::x86::tile_qx1x8`] on 512-bit registers; `a` must carry per-block sums.
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn tile_qx1x8_z<const Q5: bool, const R: usize>(
+    grp: &[u8],
+    a: &Q8Activations,
+    rows: [usize; R],
+    nb: usize,
+    out: &mut [[f32; 8]; R],
+) {
+    let bytes = 8 * if Q5 { Q5_1_BYTES } else { Q4_1_BYTES };
+    assert!(grp.len() >= nb * bytes);
+    for &r in &rows {
+        assert!(a.qs.len() >= (r + 1) * nb * QK && a.dsum.len() >= 2 * (r + 1) * nb);
+    }
+    let m4 = _mm512_set1_epi8(0x0F);
+    let m16 = _mm512_set1_epi8(0x10);
+    // Row r's fifth bits in lanes 2r and 2r + 1, as `load2` places its nibbles.
+    let twice = _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+    let mut acc = [_mm256_setzero_ps(); R];
+    for b in 0..nb {
+        let blk = grp.as_ptr().add(b * bytes);
+        let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
+        let mw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
+        let mut isum = [_mm512_setzero_si512(); R];
+        let qh = if Q5 {
+            let h = _mm256_loadu_si256(blk.add(160) as *const __m256i);
+            _mm512_permutexvar_epi32(twice, _mm512_castsi256_si512(h))
+        } else {
+            _mm512_setzero_si512()
+        };
+        for c in (0..4).step_by(2) {
+            let w = load2(blk.add(32 + 32 * c));
+            let mut lo = _mm512_and_si512(w, m4);
+            let mut hi = _mm512_and_si512(_mm512_srli_epi16::<4>(w), m4);
+            if Q5 {
+                // Bit 2c of each byte (2c + 2 in the odd lanes, which hold chunk c + 1) to bit
+                // 4, and the bit above it for the high nibbles. Rotates take counts mod 32.
+                let bit = 2 * c as i64;
+                let to4 = |b: i64| _mm512_set1_epi64((((b + 2 - 4) & 31) << 32) | ((b - 4) & 31));
+                lo = _mm512_or_si512(lo, _mm512_and_si512(_mm512_rorv_epi32(qh, to4(bit)), m16));
+                hi = _mm512_or_si512(hi, _mm512_and_si512(_mm512_rorv_epi32(qh, to4(bit + 1)), m16));
+            }
+            for r in 0..R {
+                let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK + 4 * c);
+                isum[r] = _mm512_dpbusd_epi32(isum[r], lo, act2(ap));
+                isum[r] = _mm512_dpbusd_epi32(isum[r], hi, act2(ap.add(16)));
+            }
+        }
+        for r in 0..R {
+            let ds = a.dsum.as_ptr().add(2 * (rows[r] * nb + b));
+            let d = _mm256_mul_ps(dw, _mm256_broadcast_ss(&*ds));
+            acc[r] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(fold(isum[r])), acc[r]);
+            acc[r] = _mm256_fmadd_ps(mw, _mm256_broadcast_ss(&*ds.add(1)), acc[r]);
         }
     }
     for r in 0..R {

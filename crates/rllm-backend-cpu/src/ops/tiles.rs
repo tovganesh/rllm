@@ -1,5 +1,5 @@
 //! Weights repacked into interleaved groups of eight rows for the x86 tile kernels in
-//! [`super::x86`] (`DType::Q8_0x8`, `Q4_0x8`, `Q4_Kx8`, `Q5_Kx8`, `Q6_Kx8`).
+//! [`super::x86`] (`DType::Q8_0x8`, `Q4_0x8`, `Q4_1x8`, `Q5_1x8`, `Q4_Kx8`, `Q5_Kx8`, `Q6_Kx8`).
 //!
 //! The quantized values of a group are stored in 32-byte chunks holding four
 //! consecutive bytes of each of the eight rows, so one 256-bit load is the same four
@@ -15,7 +15,10 @@
 //! ```
 //!
 //! with 8 chunks for `Q8_0` (the 32 int8 values) and 4 for `Q4_0` (its 16 nibble bytes;
-//! byte `i` holds values `i` (low nibble) and `16 + i` (high)). Per 256-value
+//! byte `i` holds values `i` (low nibble) and `16 + i` (high)). `Q4_1x8` is `Q4_0x8` with
+//! the f16 offsets `m[8]` after the scales. `Q5_1x8` adds one chunk of fifth bits after the
+//! nibbles, reordered (see [`fifth_bits`]) so that each nibble chunk finds its bits at one
+//! position of every byte. Per 256-value
 //! super-block (`Q4_Kx8`, 1,184 bytes): `d[8]`, `dmin[8]` (f16), the 6-bit sub-block
 //! scales and mins unpacked to bytes as `[sub-block][row]` (64 + 64), then 32 chunks of
 //! `qs`. `Q5_Kx8` (1,440 bytes) is the same followed by 8 chunks of `qh` (the fifth bits).
@@ -29,7 +32,10 @@ use super::kdot::q4_k_scales_mins;
 use super::kdot::quantize_q8_k;
 #[cfg(target_arch = "x86_64")]
 use super::qdot::{quantize_activations_impl, QK};
-use super::quant::{dequantize_q4_0, dequantize_q4_k, dequantize_q5_k, dequantize_q6_k, dequantize_q8_0};
+use super::quant::{
+    dequantize_q4_0, dequantize_q4_1, dequantize_q4_k, dequantize_q5_1, dequantize_q5_k, dequantize_q6_k,
+    dequantize_q8_0,
+};
 use rayon::prelude::*;
 use rllm_core::dtype::DType;
 
@@ -41,6 +47,8 @@ pub fn packed_dtype(dtype: DType) -> Option<DType> {
     Some(match dtype {
         DType::Q8_0 => DType::Q8_0x8,
         DType::Q4_0 => DType::Q4_0x8,
+        DType::Q4_1 => DType::Q4_1x8,
+        DType::Q5_1 => DType::Q5_1x8,
         DType::Q4_K => DType::Q4_Kx8,
         DType::Q5_K => DType::Q5_Kx8,
         DType::Q6_K => DType::Q6_Kx8,
@@ -53,6 +61,8 @@ fn source_dtype(dtype: DType) -> DType {
     match dtype {
         DType::Q8_0x8 => DType::Q8_0,
         DType::Q4_0x8 => DType::Q4_0,
+        DType::Q4_1x8 => DType::Q4_1,
+        DType::Q5_1x8 => DType::Q5_1,
         DType::Q4_Kx8 => DType::Q4_K,
         DType::Q5_Kx8 => DType::Q5_K,
         DType::Q6_Kx8 => DType::Q6_K,
@@ -84,6 +94,24 @@ fn encode_q4_k_scales(sc: &[u8; 8], mn: &[u8; 8]) -> [u8; 12] {
     q
 }
 
+/// Reorders `Q5_1`'s fifth bits (bit `i` of `qh` belongs to value `i`) for `Q5_1x8`, or back
+/// (`pack == false`): byte `v` holds the bits of the values at position `v` of the four nibble
+/// chunks `c`, bit `2c` for the low nibble (value `4c + v`) and `2c + 1` for the high one
+/// (value `16 + 4c + v`).
+fn fifth_bits(qh: u32, pack: bool) -> u32 {
+    let mut out = 0;
+    for c in 0..4 {
+        for v in 0..4 {
+            for hi in 0..2 {
+                let (src, packed) = (16 * hi + 4 * c + v, 8 * v + 2 * c + hi);
+                let (from, to) = if pack { (src, packed) } else { (packed, src) };
+                out |= ((qh >> from) & 1) << to;
+            }
+        }
+    }
+    out
+}
+
 /// Converts row `r`'s source block `blk` into / out of a packed group block `grp`
 /// (`pack` selects the direction). `blk` is one block of the source format.
 fn convert_block(src_dtype: DType, grp: &mut [u8], blk: &mut [u8], r: usize, pack: bool) {
@@ -100,6 +128,18 @@ fn convert_block(src_dtype: DType, grp: &mut [u8], blk: &mut [u8], r: usize, pac
             copy(grp, blk, 2 * r..2 * r + 2, 0..2);
             let n_chunks = if src_dtype == DType::Q8_0 { 8 } else { 4 };
             chunks(&mut grp[16..], &mut blk[2..], r, n_chunks, pack);
+        }
+        DType::Q4_1 | DType::Q5_1 => {
+            copy(grp, blk, 2 * r..2 * r + 2, 0..2);
+            copy(grp, blk, 16 + 2 * r..16 + 2 * r + 2, 2..4);
+            let q5 = src_dtype == DType::Q5_1;
+            chunks(&mut grp[32..], &mut blk[if q5 { 8 } else { 4 }..], r, 4, pack);
+            if q5 {
+                let (g, b) = (&mut grp[160 + 4 * r..164 + 4 * r], &mut blk[4..8]);
+                let (from, to) = if pack { (b, g) } else { (g, b) };
+                let bits = u32::from_le_bytes(from.try_into().unwrap());
+                to.copy_from_slice(&fifth_bits(bits, pack).to_le_bytes());
+            }
         }
         DType::Q4_K | DType::Q5_K => {
             copy(grp, blk, 2 * r..2 * r + 2, 0..2);
@@ -140,8 +180,8 @@ fn geometry(src_dtype: DType) -> (usize, usize, usize) {
     (bv, bb, packed)
 }
 
-/// Repacks a row-major `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K` or `Q6_K` matrix (`n % 8 == 0`, `k` a
-/// multiple of the block) into the 8-row layout. Returns the packed dtype and bytes.
+/// Repacks a row-major matrix of a format with a tile layout ([`packed_dtype`]; `n % 8 == 0`,
+/// `k` a multiple of the block) into the 8-row layout. Returns the packed dtype and bytes.
 pub fn pack(dtype: DType, src: &[u8], n: usize, k: usize) -> (DType, Vec<u8>) {
     let (bv, bb, pb) = geometry(dtype);
     assert!(n.is_multiple_of(GROUP) && k.is_multiple_of(bv));
@@ -194,6 +234,8 @@ pub fn dequantize_row(dtype: DType, src: &[u8], k: usize, row: usize, out: &mut 
     match src_dtype {
         DType::Q8_0 => dequantize_q8_0(&tmp, out),
         DType::Q4_0 => dequantize_q4_0(&tmp, out),
+        DType::Q4_1 => dequantize_q4_1(&tmp, out),
+        DType::Q5_1 => dequantize_q5_1(&tmp, out),
         DType::Q4_K => dequantize_q4_k(&tmp, out),
         DType::Q5_K => dequantize_q5_k(&tmp, out),
         _ => dequantize_q6_k(&tmp, out),
@@ -238,8 +280,9 @@ pub fn linear(dtype: DType, weight: &[u8], x: &[f32], out: &mut [f32], m: usize,
     assert!(n.is_multiple_of(GROUP) && weight.len() == n / GROUP * group_bytes);
     assert!(x.len() == m * k && out.len() == m * n);
     let a = match dtype {
-        // Q4_0 kernels take the `-8` offset from per-block activation sums.
-        DType::Q8_0x8 | DType::Q4_0x8 => Acts::Q8(quantize_activations_impl(x, dtype == DType::Q4_0x8)),
+        DType::Q8_0x8 => Acts::Q8(quantize_activations_impl(x, false)),
+        // These take the offset (`-8` or `m`) from per-block activation sums.
+        DType::Q4_0x8 | DType::Q4_1x8 | DType::Q5_1x8 => Acts::Q8(quantize_activations_impl(x, true)),
         _ => Acts::K(quantize_q8_k(x)),
     };
     let groups = n / GROUP;
@@ -316,6 +359,14 @@ unsafe fn kernel<const R: usize>(
         (DType::Q4_0x8, Acts::Q8(a), AvxVnni) => vnni::tile_q4_0x8_vex::<R>(grp, a, rows, nb, res),
         (DType::Q4_0x8, Acts::Q8(a), Vnni256) => vnni::tile_q4_0x8::<R>(grp, a, rows, nb, res),
         (DType::Q4_0x8, Acts::Q8(a), Vnni512) => vnni::tile_q4_0x8_z::<R>(grp, a, rows, nb, res),
+        (DType::Q4_1x8, Acts::Q8(a), Avx2) => x86::tile_qx1x8::<false, R>(grp, a, rows, nb, res),
+        (DType::Q4_1x8, Acts::Q8(a), AvxVnni) => vnni::tile_q4_1x8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q4_1x8, Acts::Q8(a), Vnni256) => vnni::tile_q4_1x8::<R>(grp, a, rows, nb, res),
+        (DType::Q4_1x8, Acts::Q8(a), Vnni512) => vnni::tile_qx1x8_z::<false, R>(grp, a, rows, nb, res),
+        (DType::Q5_1x8, Acts::Q8(a), Avx2) => x86::tile_qx1x8::<true, R>(grp, a, rows, nb, res),
+        (DType::Q5_1x8, Acts::Q8(a), AvxVnni) => vnni::tile_q5_1x8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q5_1x8, Acts::Q8(a), Vnni256) => vnni::tile_q5_1x8::<R>(grp, a, rows, nb, res),
+        (DType::Q5_1x8, Acts::Q8(a), Vnni512) => vnni::tile_qx1x8_z::<true, R>(grp, a, rows, nb, res),
         (DType::Q4_Kx8, Acts::K(a), Avx2) => x86::tile_q45_kx8::<false, R>(grp, a, rows, nb, res),
         (DType::Q4_Kx8, Acts::K(a), AvxVnni) => vnni::tile_q4_kx8_vex::<R>(grp, a, rows, nb, res),
         (DType::Q4_Kx8, Acts::K(a), Vnni256) => vnni::tile_q4_kx8::<R>(grp, a, rows, nb, res),
@@ -347,11 +398,23 @@ mod tests {
             .collect()
     }
 
+    const SOURCES: [DType; 7] = [
+        DType::Q8_0,
+        DType::Q4_0,
+        DType::Q4_1,
+        DType::Q5_1,
+        DType::Q4_K,
+        DType::Q5_K,
+        DType::Q6_K,
+    ];
+
     fn weights(dtype: DType, wf: &[f32]) -> Vec<u8> {
         let mut w = vec![0u8; dtype.storage_bytes(wf.len())];
         match dtype {
             DType::Q8_0 => quantize_f32_to_q8_0(wf, &mut w),
             DType::Q4_0 => quantize_f32_to_q4_0(wf, &mut w),
+            DType::Q4_1 => w = crate::ops::quant::quantize_f32_to_q4_1(wf),
+            DType::Q5_1 => w = crate::ops::quant::quantize_f32_to_q5_1(wf),
             DType::Q4_K => w = crate::ops::quant::quantize_f32_to_q4_k(wf),
             DType::Q5_K => w = crate::ops::quant::quantize_f32_to_q5_k(wf),
             _ => w = crate::ops::quant::quantize_f32_to_q6_k(wf),
@@ -363,7 +426,7 @@ mod tests {
     fn pack_round_trips_and_rows_dequantize() {
         let (n, k) = (24, 512);
         let wf = data(n * k, 3);
-        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K] {
+        for dtype in SOURCES {
             let w = weights(dtype, &wf);
             let (packed, p) = pack(dtype, &w, n, k);
             assert_eq!(p.len(), packed.storage_bytes(n * k));
@@ -393,6 +456,8 @@ mod tests {
         for (dtype, fmt) in [
             (DType::Q8_0, QFormat::Q8_0),
             (DType::Q4_0, QFormat::Q4_0),
+            (DType::Q4_1, QFormat::Q4_1),
+            (DType::Q5_1, QFormat::Q5_1),
             (DType::Q4_K, QFormat::Q4K),
             (DType::Q5_K, QFormat::Q5K),
             (DType::Q6_K, QFormat::Q6K),
@@ -445,9 +510,10 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn random_group(dtype: DType, nb: usize, next: &mut impl FnMut() -> u32) -> Vec<u8> {
         let (_, _, pb) = geometry(source_dtype(dtype));
-        // Bytes of f16 scales at the start of each 8-row block; then Q4_K's and Q5_K's sub-block
+        // Bytes of f16 scales (and offsets) at the start of each 8-row block; then Q4_K's and Q5_K's sub-block
         // scales and mins are 6-bit values.
         let (scales, six_bit) = match dtype {
+            DType::Q4_1x8 | DType::Q5_1x8 => (32, 0),
             DType::Q4_Kx8 | DType::Q5_Kx8 => (32, 128),
             _ => (16, 0),
         };
@@ -493,6 +559,8 @@ mod tests {
         for dtype in [
             DType::Q8_0x8,
             DType::Q4_0x8,
+            DType::Q4_1x8,
+            DType::Q5_1x8,
             DType::Q4_Kx8,
             DType::Q5_Kx8,
             DType::Q6_Kx8,
@@ -516,7 +584,7 @@ mod tests {
                     let a = if k_quant {
                         Acts::K(quantize_q8_k(&x))
                     } else {
-                        Acts::Q8(quantize_activations_impl(&x, dtype == DType::Q4_0x8))
+                        Acts::Q8(quantize_activations_impl(&x, dtype != DType::Q8_0x8))
                     };
                     for &isa in isas.iter().skip(1) {
                         let ctx = format!("{dtype} {isa:?} nb={nb} round={round}");
@@ -556,6 +624,8 @@ mod tests {
         for (dtype, fmt) in [
             (DType::Q8_0x8, QFormat::Q8_0),
             (DType::Q4_0x8, QFormat::Q4_0),
+            (DType::Q4_1x8, QFormat::Q4_1),
+            (DType::Q5_1x8, QFormat::Q5_1),
             (DType::Q4_Kx8, QFormat::Q4K),
             (DType::Q5_Kx8, QFormat::Q5K),
             (DType::Q6_Kx8, QFormat::Q6K),
@@ -569,6 +639,7 @@ mod tests {
                 });
                 let header = match dtype {
                     DType::Q8_0x8 | DType::Q4_0x8 => 16,
+                    DType::Q4_1x8 | DType::Q5_1x8 => 32,
                     DType::Q6_Kx8 => 144,
                     _ => 160,
                 };
@@ -578,8 +649,8 @@ mod tests {
                     let mut want = [0f32; GROUP];
                     linear_quantized(fmt, &w, &x, &mut want, 1, GROUP, k);
                     let a = match dtype {
-                        DType::Q8_0x8 | DType::Q4_0x8 => {
-                            Acts::Q8(quantize_activations_impl(&x, dtype == DType::Q4_0x8))
+                        DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_1x8 | DType::Q5_1x8 => {
+                            Acts::Q8(quantize_activations_impl(&x, dtype != DType::Q8_0x8))
                         }
                         _ => Acts::K(quantize_q8_k(&x)),
                     };
@@ -624,10 +695,12 @@ mod tests {
         }
         let (n, k) = (128, 2048);
         let (wf, x) = (data(n * k, 1), data(4 * k, 2));
-        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q5_K, DType::Q6_K] {
+        for dtype in SOURCES {
             let (packed, w) = pack(dtype, &weights(dtype, &wf), n, k);
             let a = match packed {
-                DType::Q8_0x8 | DType::Q4_0x8 => Acts::Q8(quantize_activations_impl(&x, packed == DType::Q4_0x8)),
+                DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_1x8 | DType::Q5_1x8 => {
+                    Acts::Q8(quantize_activations_impl(&x, packed != DType::Q8_0x8))
+                }
                 _ => Acts::K(quantize_q8_k(&x)),
             };
             let isas = available_isas();
