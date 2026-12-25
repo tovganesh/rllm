@@ -401,6 +401,34 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**Native Q4_1 / Q5_1 tiles and a faster activation quantizer on x86_64**
+
+Q4_1 and Q5_1 weights used to be requantized to Q8_0 tiles on x86. They now have their own 8-row layouts at their source size: `Q4_1x8` is `Q4_0x8` with the rows' offsets after their scales (20 bytes per 32 values against 34 for Q8_0), and `Q5_1x8` adds one 32-byte chunk of fifth bits (24 bytes).
+
+The kernels alone made SmolLM2 prompts 7–9% slower, although four rows run at 101–113 GMAC/s against 77 for the Q8_0 tiles they replace. The time went into quantizing the activations, which was scalar on x86 and runs on one thread. It now uses AVX2: 128 × 576 values take 64 µs instead of 452 µs, or 81 instead of 473 with the block sums these formats need. This speeds up every format that uses Q8 activations, Q8_0 and Q4_0 included.
+
+i9-13900H, Windows 11, AVX-VNNI, default threads, `main` against this change (both parts) in alternating order, 8 paired rounds, medians in tokens/s. Other programs were using some of the CPU and its clock varied between rows, so compare the paired changes, not the rows:
+
+| model | pp128 | paired change | tg32 | paired change |
+| --- | ---: | ---: | ---: | ---: |
+| 1B Q4_1 | 151 → 324 | **+97%** | 31.9 → 52.0 | **+55%** |
+| 1B Q5_1 | 128 → 215 | **+70%** | 31.0 → 41.3 | **+32%** |
+| 1B Q8_0 | 114 → 178 | **+56%** | 29.4 → 30.5 | +5% |
+| SmolLM2 Q4_1 | 479 → 1,052 | **+119%** | 134 → 256 | **+96%** |
+| SmolLM2 Q5_1 | 526 → 970 | **+92%** | 172 → 247 | **+46%** |
+| SmolLM2 Q5_K_M | 336 → 526 | **+54%** | 136 → 146 | +10% |
+| SmolLM2 Q8_0 | 316 → 645 | **+104%** | 119 → 146 | **+18%** |
+| SmolLM2 Q4_0 | 324 → 680 | **+111%** | 153 → 180 | **+19%** |
+| SmolLM2 Q4_K_M | 337 → 518 | **+53%** | 134 → 152 | **+14%** |
+| 1B Q4_K_M (K-quant activations, not affected) | 128 → 150 | −2% (10 rounds, noisy) | 29.7 → 29.8 | −3% (noisy) |
+
+The SmolLM2 `_K_M` files gain because their 576-wide layers can't be K-quants and use Q8 activations.
+
+- **Memory:** 1B Q4_1 decodes with 832 MB of private memory instead of 1,239 MB (−33%), Q5_1 with 949 instead of 1,241 MB (−24%).
+- **Perplexity** (SmolLM2, against llama.cpp): Q4_1 +0.04% (requantized: +0.62%), Q5_1 +0.16% (requantized: +0.09%). The AVX2 and AVX-VNNI kernels give the same value. Q8_0 is unchanged to the last digit by the new quantizer.
+- **Text files on Windows:** score a file with LF line endings. With CRLF, llama.cpp and rllm differed by about 1% in every format, F16 included.
+- **Tests:** random blocks on every instruction set the CPU has, all-maximum values, and the quantizer against the portable one on exact halves and their neighbours. Thirteen planted bugs each fail a test.
+
 **Native Q5_K tiles on x86_64**
 
 Q5_K weights used to be requantized to Q8_0 tiles on x86. They now have their own 8-row layout, `Q5_Kx8`: the Q4_K tile followed by eight chunks of fifth bits, 180 bytes per row and super-block against 272 for Q8_0. Llama-3.2-1B Q5_K_M decodes with 921 MB of private memory instead of 1,207 MB (−24%), and the requantization error is gone.
@@ -416,7 +444,7 @@ i9-13900H, Windows 11, default threads, `main` against this change in alternatin
 | SmolLM2 Q5_K_M, AVX-VNNI | pp128 | 436 | 425 | −4% | 2 of 8 |
 | SmolLM2 Q5_K_M, AVX-VNNI | tg32 | 159 | 162 | +4% | 6 of 8 |
 
-- **Where the gain comes from:** memory traffic. On weights already in cache the Q5_K kernel is slower than the Q8_0 one: 45 against 55 GMAC/s for one row on a P-core, 67–72 against 77 for four rows, and about 10 against 13 for one row on an E-core. That is why SmolLM2, whose weights are small, hardly changes. Only its 1536-wide layers are Q5_K; its 576-wide ones are Q5_1, which is still requantized.
+- **Where the gain comes from:** memory traffic. On weights already in cache the Q5_K kernel is slower than the Q8_0 one: 45 against 55 GMAC/s for one row on a P-core, 67–72 against 77 for four rows, and about 10 against 13 for one row on an E-core. That is why SmolLM2, whose weights are small, hardly changes. Only its 1536-wide layers are Q5_K; its 576-wide ones are Q5_1, which was still requantized then.
 - **Q4_K** shares the kernel source and keeps its speed (1B Q4_K_M: −0.5% and −0.2%). Unrolling its sub-block loop like Q5_K's made its AVX-VNNI prompt kernel 13% slower, so only Q5_K is unrolled.
 - **AVX2 limit:** 16-bit sums hold eight products of 4-bit weights but only four of 5-bit ones, so the AVX2 kernel widens twice per sub-block. A test with all-maximum weights and activations covers it; random blocks alone are far from the limit.
 - **Correctness:** SmolLM2 Q5_K_M perplexity is within 0.22% of llama.cpp with both kernel sets. Eight planted bugs each fail the tests.
