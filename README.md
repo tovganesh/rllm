@@ -96,7 +96,7 @@ Remaining limitations:
 4. **Small models rarely write `[n]` citations.** SmolLM2-135M answers correctly from the sources but usually without citation markers; the response then carries a warning. Dense thresholds are calibrated only for bge-small-en-v1.5 and all-MiniLM-L6-v2. The reranker is lexical, not a neural cross-encoder.
 5. **No authentication, per-client rate limiting or TLS** — put rllm behind a reverse proxy for anything exposed. A single engine thread serves one model per process.
 6. **The prefix cache shares whole blocks only** (no copy-on-write of partial blocks), and only exact prefixes: RAG prompts whose retrieved passages differ reuse just the instructions before them.
-7. **Windows is untested.** CI builds and tests macOS arm64, Linux x86_64 and Linux arm64 only. On non-Apple CPUs the default thread count is every logical processor (SMT siblings and Intel E-cores included), which may not be the fastest setting; pass `--threads` to choose. See [docs/HANDOVER.md](docs/HANDOVER.md).
+7. **Windows is lightly tested.** It builds and passes the unit tests with the MSVC toolchain (also in CI), but the tests that need GGUF files have not been run there and its speed has not been measured. On non-Apple CPUs the default thread count is every logical processor (SMT siblings and Intel E-cores included), which may not be the fastest setting; pass `--threads` to choose. See [docs/HANDOVER.md](docs/HANDOVER.md).
 
 ---
 
@@ -105,7 +105,7 @@ Remaining limitations:
 - **P0 — Correctness:** ✅ done — projection layout, causal prefill, per-token RoPE, prefix-cache block ownership, aligned storage, input bounds, numerical reference tests.
 - **P1 — Real models:** ✅ done — GGUF loading, BPE and WordPiece tokenizers, chat templates, `rllm generate`, real-model chat completions, BERT embedding models, LLM-generated RAG answers with verified citations.
 - **P2 — Serving:** ✅ done — dedicated engine thread with per-request channels, SSE streaming, cancellation on disconnect, queue/`max_tokens`/body limits with 429s, structured errors, Prometheus metrics, graceful shutdown.
-- **P3 — Performance & backends:** 🟡 CPU and Metal done — int8 `SDOT` kernels, Accelerate GEMM, parallelism tuning, a spinning decode thread pool, small-batch (2–32 token) kernels, prompt-lookup speculative decoding, GQA-grouped attention, native Q4_K / Q5_K / Q6_K kernels on CPU and Metal, repacked Q4_0 with i8mm, a Metal executor with tiled attention, perplexity/greedy parity tests against llama.cpp CPU and Metal. GQA-shared Metal decode attention, native F16 weights. AVX2 and AVX-512 VNNI kernels with 8-row interleaved weight tiles on x86_64. i8mm K-quant prompt kernels. Native Q4_1 / Q5_1 kernels on CPU and Metal. Remaining (x86 CPU, see [docs/HANDOVER.md](docs/HANDOVER.md)): native x86 tiles for Q5_K / Q4_1 / Q5_1, AVX-VNNI for client CPUs, thread counts on hybrid / SMT CPUs, small-model threading, Windows support, AMX. Also remaining: CUDA.
+- **P3 — Performance & backends:** 🟡 CPU and Metal done — int8 `SDOT` kernels, Accelerate GEMM, parallelism tuning, a spinning decode thread pool, small-batch (2–32 token) kernels, prompt-lookup speculative decoding, GQA-grouped attention, native Q4_K / Q5_K / Q6_K kernels on CPU and Metal, repacked Q4_0 with i8mm, a Metal executor with tiled attention, perplexity/greedy parity tests against llama.cpp CPU and Metal. GQA-shared Metal decode attention, native F16 weights. AVX2 and AVX-512 VNNI kernels with 8-row interleaved weight tiles on x86_64. i8mm K-quant prompt kernels. Native Q4_1 / Q5_1 kernels on CPU and Metal. Remaining (x86 CPU, see [docs/HANDOVER.md](docs/HANDOVER.md)): native x86 tiles for Q5_K / Q4_1 / Q5_1, AVX-VNNI for client CPUs, thread counts on hybrid / SMT CPUs, small-model threading, AMX. Also remaining: CUDA.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the target design, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for benchmark status and [docs/HANDOVER.md](docs/HANDOVER.md) for the working conventions and the open x86 CPU work.
 
@@ -135,7 +135,7 @@ rllm/
 
 ### Prerequisites
 - Rust 1.89+ (AVX-512 intrinsics in the x86 kernels; also required by locked dependencies). CI uses 1.99.1.
-- Windows: untested so far. Use the MSVC toolchain (`x86_64-pc-windows-msvc`, Visual Studio Build Tools); see [docs/HANDOVER.md](docs/HANDOVER.md).
+- Windows: use the MSVC toolchain (`x86_64-pc-windows-msvc`, Visual Studio Build Tools); see [docs/HANDOVER.md](docs/HANDOVER.md).
 
 ### Build & Test
 ```bash
@@ -144,7 +144,7 @@ cargo test --workspace
 cargo doc --workspace --no-deps --open
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests on macOS arm64 (including the Metal tests), Linux x86_64 and Linux arm64, plus a `cargo check` on the minimum supported Rust version (1.89). Tests that need GGUF files under `models/` skip themselves when the files are absent.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests on macOS arm64 (including the Metal tests), Linux x86_64, Linux arm64 and Windows x86_64, plus a `cargo check` on the minimum supported Rust version (1.89). Tests that need GGUF files under `models/` skip themselves when the files are absent.
 
 ### Run a real model
 
