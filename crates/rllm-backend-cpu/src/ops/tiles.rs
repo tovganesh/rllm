@@ -270,35 +270,53 @@ pub fn linear(dtype: DType, weight: &[u8], x: &[f32], out: &mut [f32], m: usize,
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 fn tile<const R: usize>(dtype: DType, grp: &[u8], a: &Acts, i: usize, nb: usize, at: OutPtr, n: usize) {
-    use super::x86;
     let rows: [usize; R] = std::array::from_fn(|r| i + r);
     let mut res = [[0f32; GROUP]; R];
-    // SAFETY: AVX2 checked by `linear`, VNNI by `has_vnni` / `has_vnni512`; the kernels assert their
-    // slice bounds.
-    unsafe {
-        use super::x86_vnni as vnni;
-        let v = x86::has_vnni();
-        let z = x86::has_vnni512();
-        match (dtype, a) {
-            (DType::Q8_0x8, Acts::Q8(a)) if z => vnni::tile_q8_0x8_z::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q4_0x8, Acts::Q8(a)) if z => vnni::tile_q4_0x8_z::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q4_Kx8, Acts::K(a)) if z => vnni::tile_q4_kx8_z::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q6_Kx8, Acts::K(a)) if z => vnni::tile_q6_kx8_z::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q8_0x8, Acts::Q8(a)) if v => vnni::tile_q8_0x8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q4_0x8, Acts::Q8(a)) if v => vnni::tile_q4_0x8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q4_Kx8, Acts::K(a)) if v => vnni::tile_q4_kx8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q6_Kx8, Acts::K(a)) if v => vnni::tile_q6_kx8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q8_0x8, Acts::Q8(a)) => x86::tile_q8_0x8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q4_0x8, Acts::Q8(a)) => x86::tile_q4_0x8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q4_Kx8, Acts::K(a)) => x86::tile_q4_kx8::<R>(grp, a, rows, nb, &mut res),
-            (DType::Q6_Kx8, Acts::K(a)) => x86::tile_q6_kx8::<R>(grp, a, rows, nb, &mut res),
-            _ => unreachable!("activations do not match {dtype}"),
-        }
-    }
+    // SAFETY: AVX2 checked by `linear`; `tile_isa` only names instruction sets the CPU has.
+    unsafe { kernel::<R>(super::x86::tile_isa(), dtype, grp, a, rows, nb, &mut res) };
     for (r, v) in res.iter().enumerate() {
         // SAFETY: `at + r * n .. + 8` lies in the output (row i + r, columns of this
         // group); each such span is written by exactly one task.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), at.get().add(r * n), GROUP) };
+    }
+}
+
+/// Runs the `isa` tile kernel for `dtype`.
+///
+/// # Safety
+///
+/// The CPU must have `isa`. The kernels assert their slice bounds.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn kernel<const R: usize>(
+    isa: super::x86::TileIsa,
+    dtype: DType,
+    grp: &[u8],
+    a: &Acts,
+    rows: [usize; R],
+    nb: usize,
+    res: &mut [[f32; GROUP]; R],
+) {
+    use super::x86::{self, TileIsa::*};
+    use super::x86_vnni as vnni;
+    match (dtype, a, isa) {
+        (DType::Q8_0x8, Acts::Q8(a), Avx2) => x86::tile_q8_0x8::<R>(grp, a, rows, nb, res),
+        (DType::Q8_0x8, Acts::Q8(a), AvxVnni) => vnni::tile_q8_0x8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q8_0x8, Acts::Q8(a), Vnni256) => vnni::tile_q8_0x8::<R>(grp, a, rows, nb, res),
+        (DType::Q8_0x8, Acts::Q8(a), Vnni512) => vnni::tile_q8_0x8_z::<R>(grp, a, rows, nb, res),
+        (DType::Q4_0x8, Acts::Q8(a), Avx2) => x86::tile_q4_0x8::<R>(grp, a, rows, nb, res),
+        (DType::Q4_0x8, Acts::Q8(a), AvxVnni) => vnni::tile_q4_0x8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q4_0x8, Acts::Q8(a), Vnni256) => vnni::tile_q4_0x8::<R>(grp, a, rows, nb, res),
+        (DType::Q4_0x8, Acts::Q8(a), Vnni512) => vnni::tile_q4_0x8_z::<R>(grp, a, rows, nb, res),
+        (DType::Q4_Kx8, Acts::K(a), Avx2) => x86::tile_q4_kx8::<R>(grp, a, rows, nb, res),
+        (DType::Q4_Kx8, Acts::K(a), AvxVnni) => vnni::tile_q4_kx8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q4_Kx8, Acts::K(a), Vnni256) => vnni::tile_q4_kx8::<R>(grp, a, rows, nb, res),
+        (DType::Q4_Kx8, Acts::K(a), Vnni512) => vnni::tile_q4_kx8_z::<R>(grp, a, rows, nb, res),
+        (DType::Q6_Kx8, Acts::K(a), Avx2) => x86::tile_q6_kx8::<R>(grp, a, rows, nb, res),
+        (DType::Q6_Kx8, Acts::K(a), AvxVnni) => vnni::tile_q6_kx8_vex::<R>(grp, a, rows, nb, res),
+        (DType::Q6_Kx8, Acts::K(a), Vnni256) => vnni::tile_q6_kx8::<R>(grp, a, rows, nb, res),
+        (DType::Q6_Kx8, Acts::K(a), Vnni512) => vnni::tile_q6_kx8_z::<R>(grp, a, rows, nb, res),
+        _ => unreachable!("activations do not match {dtype}"),
     }
 }
 
@@ -381,6 +399,180 @@ mod tests {
                         idx % n
                     );
                 }
+            }
+        }
+    }
+
+    /// The tile instruction sets this CPU has, whether or not they are the ones selected.
+    #[cfg(target_arch = "x86_64")]
+    fn available_isas() -> Vec<crate::ops::x86::TileIsa> {
+        use crate::ops::x86::TileIsa::*;
+        let mut isas = vec![];
+        if crate::ops::x86::has_avx2() {
+            isas.push(Avx2);
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                isas.push(AvxVnni);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                isas.push(Vnni256);
+                if std::arch::is_x86_feature_detected!("avx512bw") {
+                    isas.push(Vnni512);
+                }
+            }
+        }
+        isas
+    }
+
+    /// One group of `nb` random packed blocks: every value byte random (`Q8_0` without
+    /// -128, which no quantizer writes), scales finite.
+    #[cfg(target_arch = "x86_64")]
+    fn random_group(dtype: DType, nb: usize, next: &mut impl FnMut() -> u32) -> Vec<u8> {
+        let (_, _, pb) = geometry(source_dtype(dtype));
+        // Bytes of f16 scales at the start of each 8-row block; then Q4_K's sub-block
+        // scales and mins are 6-bit values.
+        let (scales, six_bit) = match dtype {
+            DType::Q4_Kx8 => (32, 128),
+            _ => (16, 0),
+        };
+        let mut g: Vec<u8> = (0..GROUP * nb * pb).map(|_| (next() >> 13) as u8).collect();
+        for blk in g.chunks_exact_mut(GROUP * pb) {
+            for s in blk[..scales].chunks_exact_mut(2) {
+                let v = half::f16::from_f32((next() % 2000) as f32 / 1000.0 - 1.0);
+                s.copy_from_slice(&v.to_le_bytes());
+            }
+            for v in &mut blk[scales..scales + six_bit] {
+                *v &= 63;
+            }
+            if dtype == DType::Q8_0x8 {
+                for v in blk[scales..].iter_mut().filter(|v| **v == 0x80) {
+                    *v = 0x81;
+                }
+            }
+        }
+        g
+    }
+
+    /// Every kernel set this CPU has gives bit-identical results on random blocks: the
+    /// integer sums are exact and the float steps are the same.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tile_instruction_sets_agree_on_random_blocks() {
+        let isas = available_isas();
+        let mut s = 0x9E37_79B9u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        fn run<const R: usize>(isa: crate::ops::x86::TileIsa, dt: DType, g: &[u8], a: &Acts, nb: usize) -> Vec<u32> {
+            // Rows out of order, so a kernel can't get away with ignoring `rows`.
+            let rows: [usize; R] = std::array::from_fn(|r| (r + 2) % 4);
+            let mut out = [[0f32; GROUP]; R];
+            // SAFETY: `isa` comes from `available_isas`.
+            unsafe { kernel::<R>(isa, dt, g, a, rows, nb, &mut out) };
+            out.iter().flatten().map(|v| v.to_bits()).collect()
+        }
+        for dtype in [DType::Q8_0x8, DType::Q4_0x8, DType::Q4_Kx8, DType::Q6_Kx8] {
+            let k_quant = matches!(dtype, DType::Q4_Kx8 | DType::Q6_Kx8);
+            for nb in [1, 2, 3] {
+                for round in 0..20 {
+                    let g = random_group(dtype, nb, &mut next);
+                    let k = nb * if k_quant { 256 } else { 32 };
+                    // Half the rounds use full-scale activations, to reach the extremes.
+                    let x: Vec<f32> = (0..4 * k)
+                        .map(|_| {
+                            let v = (next() >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+                            if round % 2 == 0 {
+                                v
+                            } else {
+                                v.signum()
+                            }
+                        })
+                        .collect();
+                    let a = if k_quant {
+                        Acts::K(quantize_q8_k(&x))
+                    } else {
+                        Acts::Q8(quantize_activations_impl(&x, dtype == DType::Q4_0x8))
+                    };
+                    for &isa in isas.iter().skip(1) {
+                        let ctx = format!("{dtype} {isa:?} nb={nb} round={round}");
+                        assert_eq!(
+                            run::<1>(isa, dtype, &g, &a, nb),
+                            run::<1>(isas[0], dtype, &g, &a, nb),
+                            "{ctx} R=1"
+                        );
+                        assert_eq!(
+                            run::<2>(isa, dtype, &g, &a, nb),
+                            run::<2>(isas[0], dtype, &g, &a, nb),
+                            "{ctx} R=2"
+                        );
+                        assert_eq!(
+                            run::<3>(isa, dtype, &g, &a, nb),
+                            run::<3>(isas[0], dtype, &g, &a, nb),
+                            "{ctx} R=3"
+                        );
+                        assert_eq!(
+                            run::<4>(isa, dtype, &g, &a, nb),
+                            run::<4>(isas[0], dtype, &g, &a, nb),
+                            "{ctx} R=4"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Single-thread speed of each kernel set on in-cache weights, interleaved:
+    /// `cargo test --release -p rllm-backend-cpu --lib tile_kernel_bench -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn tile_kernel_bench() {
+        fn gmacs<const R: usize>(isa: crate::ops::x86::TileIsa, dt: DType, w: &[u8], a: &Acts, k: usize) -> f64 {
+            let (bv, _, pb) = geometry(source_dtype(dt));
+            let nb = k / bv;
+            let groups = w.len() / (GROUP * nb * pb);
+            let reps = 400 / R;
+            let mut out = [[0f32; GROUP]; R];
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                for g in w.chunks_exact(GROUP * nb * pb) {
+                    // SAFETY: `isa` comes from `available_isas`.
+                    unsafe { kernel::<R>(isa, dt, g, a, std::array::from_fn(|r| r), nb, &mut out) };
+                    std::hint::black_box(&mut out);
+                }
+            }
+            (reps * groups * GROUP * R * k) as f64 / t.elapsed().as_secs_f64() / 1e9
+        }
+        let (n, k) = (128, 2048);
+        let (wf, x) = (data(n * k, 1), data(4 * k, 2));
+        for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K] {
+            let (packed, w) = pack(dtype, &weights(dtype, &wf), n, k);
+            let a = match packed {
+                DType::Q8_0x8 | DType::Q4_0x8 => Acts::Q8(quantize_activations_impl(&x, packed == DType::Q4_0x8)),
+                _ => Acts::K(quantize_q8_k(&x)),
+            };
+            let isas = available_isas();
+            let mut t = vec![[vec![], vec![]]; isas.len()];
+            for _ in 0..41 {
+                for (i, &isa) in isas.iter().enumerate() {
+                    t[i][0].push(gmacs::<1>(isa, packed, &w, &a, k));
+                    t[i][1].push(gmacs::<4>(isa, packed, &w, &a, k));
+                }
+            }
+            for (isa, t) in isas.iter().zip(&mut t) {
+                let [r1, r4] = t.each_mut().map(|v| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                });
+                println!(
+                    "{dtype:<5} {:<8} 1 row {r1:6.1}   4 rows {r4:6.1} GMAC/s (median)",
+                    format!("{isa:?}")
+                );
             }
         }
     }

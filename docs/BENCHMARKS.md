@@ -401,6 +401,44 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**x86_64 AVX-VNNI tile kernels for client CPUs**
+
+Intel client CPUs since Alder Lake have no AVX-512, but they do have AVX-VNNI, the VEX encoding of 256-bit `vpdpbusd`. The 256-bit kernels in `ops/x86_vnni.rs` now have one body compiled for both encodings, and CPUs with only AVX-VNNI use the new `*_vex` versions instead of the AVX2 kernels. `RLLM_NO_VNNI=1` forces AVX2.
+
+Micro-benchmark on an Intel i9-13900H (Windows 11): one thread pinned to a P-core or an E-core, a 128 × 2048 matrix, the two kernel sets interleaved, medians of 41 rounds. The two figures are two runs. "1 row" is decode, "4 rows" is a prompt tile.
+
+| format | P-core, 1 row | P-core, 4 rows | E-core, 1 row | E-core, 4 rows |
+| --- | ---: | ---: | ---: | ---: |
+| Q8_0 | +17% / +22% | +42% / +38% | 0% / −1% | +45% / +45% |
+| Q4_0 | +8% / +10% | +26% / +29% | +30% / +27% | +22% / +23% |
+| Q4_K | +11% / +9% | +31% / +29% | +24% / +25% | +1% / +2% |
+| Q6_K | +8% / +12% | +19% / −2% | +16% / +17% | +8% / +6% |
+
+**Real models.** Same binary, AVX2 kernels (`RLLM_NO_VNNI=1`) against AVX-VNNI, on the same i9-13900H with 6 threads pinned to the P-cores (one per core). Medians of 5 interleaved rounds, with the lowest and highest per-round change in brackets:
+
+| model | prompt (pp128) | decode (tg32) |
+| --- | ---: | ---: |
+| SmolLM2 Q8_0 | 495 → 494 (0%) [−10, +64] | 122 → 140 (+15%) [−11, +54] |
+| 1B Q8_0 | 141 → 174 (**+24%**) [+13, +29] | 27.6 → 27.1 (−2%) [−11, +17] |
+| 1B Q4_K_M | 193 → 209 (**+9%**) [+8, +13] | 37.4 → 37.9 (+1%) [−3, +6] |
+| 1B Q4_0 | 158 → 175 (**+11%**) [+8, +23] | 38.3 → 38.3 (0%) [−13, +11] |
+
+1B prompts are faster in every round. 1B decode does not change measurably, and the SmolLM2 runs are too noisy to call. With the default 20 threads (`ab_bench.py`, 5 rounds) the 1B prompt gain is smaller, +4% to +10%, and decode moves between −7% and +6%. Perplexity of SmolLM2 in five formats is the same to four decimals with both kernel sets, and within 1% of llama.cpp.
+
+Against llama.cpp (tag b12359, its `alderlake` CPU backend), both with 6 threads on the same P-cores, 2 repetitions:
+
+| model | pp128 | pp512 | tg128 |
+| --- | ---: | ---: | ---: |
+| SmolLM2 Q8_0 | 0.39x | 0.38x | 0.56x |
+| 1B Q8_0 | 0.77x | 0.79x | 0.66x |
+| 1B Q4_K_M | 0.90x | 0.68x | 0.84x |
+| 1B Q4_0 | 0.82x | 0.74x | 0.86x |
+
+The kernel table above is for small matrices on one thread. Run it with `cargo test --release -p rllm-backend-cpu --lib tile_kernel_bench -- --ignored --nocapture`.
+
+- **Q6_K, 4 rows:** the body keeps 16 accumulators, as many as AVX-VNNI has registers. A version that handles one 32-value group at a time (4 accumulators, two passes over the weight chunks) was no faster on a P-core (+2%), so it was dropped.
+- **Tests:** every kernel set the CPU has must give bit-identical results on random blocks, for 1–4 activation rows. Eight planted bugs (operand order, offsets, nibbles, scale indices, dispatch) each fail the tests.
+
 **x86_64 512-bit VNNI kernels on Zen 5 (PR #37)**
 
 PR #37 adds 512-bit versions of the VNNI tile kernels (`*_z` in `ops/x86_vnni.rs`) that do two 4-byte chunks per `vpdpbusd`.
