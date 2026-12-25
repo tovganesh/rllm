@@ -1,0 +1,3 @@
+# The perplexity tests score this file against llama.cpp reference values made from the LF
+# version; a CRLF checkout (Git for Windows default) changes the tokens and fails them.
+LICENSE text eol=lf
