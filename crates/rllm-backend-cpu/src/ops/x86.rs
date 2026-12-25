@@ -448,6 +448,74 @@ pub unsafe fn widen_f16(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Largest of the eight lanes.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn hmax_ps(m: __m256) -> f32 {
+    let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)))
+}
+
+/// 32 `i32`s to `i8`s in order, saturating.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_i32_to_i8(q: [__m256i; 4]) -> __m256i {
+    let q = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+    // Undoes the per-128-bit-lane interleaving of the two packs.
+    _mm256_permutevar8x32_epi32(q, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+}
+
+/// Quantizes activations to `Q8_K` super-blocks, bit-identical to the portable version
+/// for finite input, except in blocks below ~1e-36, where `-127 / max` overflows: their
+/// values can differ, but their stored scale is 0.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn quantize_q8_k(x: &[f32]) -> Q8KActivations {
+    let nb = x.len() / QK_K;
+    let mut a = Q8KActivations {
+        d: Vec::with_capacity(nb),
+        qs: vec![0i8; x.len()],
+        bsums: vec![0i16; nb * 16],
+    };
+    let sign = _mm256_set1_ps(-0.0);
+    let blocks = x.as_chunks::<QK_K>().0.iter();
+    let outs = a.qs.as_chunks_mut::<QK_K>().0.iter_mut();
+    for ((block, out), sums) in blocks.zip(outs).zip(a.bsums.as_chunks_mut::<16>().0) {
+        let load = |i: usize| _mm256_loadu_ps(block.as_ptr().add(8 * i));
+        let mut m = [_mm256_setzero_ps(); 4];
+        for i in 0..QK_K / 8 {
+            m[i % 4] = _mm256_max_ps(_mm256_andnot_ps(sign, load(i)), m[i % 4]);
+        }
+        let amax = hmax_ps(_mm256_max_ps(_mm256_max_ps(m[0], m[1]), _mm256_max_ps(m[2], m[3])));
+        if amax == 0.0 {
+            a.d.push(0.0);
+            continue;
+        }
+        // The scale takes the sign of the first value of largest magnitude.
+        let max = *block.iter().find(|v| v.abs() == amax).unwrap();
+        let iscale = -127.0 / max;
+        let s = _mm256_set1_ps(iscale);
+        // Sums of adjacent pairs, 32 values per vector.
+        let mut p = [_mm256_setzero_si256(); QK_K / 32];
+        for (i, p) in p.iter_mut().enumerate() {
+            // Rounds halves to even; the packs saturate at 127.
+            let q = std::array::from_fn(|j| _mm256_cvtps_epi32(_mm256_mul_ps(load(4 * i + j), s)));
+            let q = pack_i32_to_i8(q);
+            _mm256_storeu_si256(out.as_mut_ptr().add(32 * i) as *mut __m256i, q);
+            *p = _mm256_maddubs_epi16(_mm256_set1_epi8(1), q);
+        }
+        // Each 128-bit lane of `p[i]` holds one run of 16: the even runs end up in the low
+        // lane, the odd ones in the high lane.
+        let h: [__m256i; 4] = std::array::from_fn(|i| _mm256_hadd_epi16(p[2 * i], p[2 * i + 1]));
+        let h = _mm256_hadd_epi16(_mm256_hadd_epi16(h[0], h[1]), _mm256_hadd_epi16(h[2], h[3]));
+        let (even, odd) = (_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+        _mm_storeu_si128(sums.as_mut_ptr() as *mut __m128i, _mm_unpacklo_epi16(even, odd));
+        _mm_storeu_si128(sums.as_mut_ptr().add(8) as *mut __m128i, _mm_unpackhi_epi16(even, odd));
+        a.d.push(1.0 / iscale);
+    }
+    a
+}
+
 /// Quantizes activations to `Q8_0` blocks, bit-identical to the portable
 /// version for finite input, except in blocks below ~1e-36, where `1 / scale` overflows: their
 /// values can differ, but their stored scale is 0. `f32::round` (halves away
@@ -464,23 +532,18 @@ pub unsafe fn quantize_q8_0(x: &[f32], with_sums: bool) -> Q8Activations {
     };
     let sign = _mm256_set1_ps(-0.0);
     let half = _mm256_set1_ps(0.5f32.next_down());
-    // Undoes the per-128-bit-lane interleaving of the two packs.
-    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (block, out) in x.as_chunks::<QK>().0.iter().zip(a.qs.as_chunks_mut::<QK>().0) {
         let v: [__m256; 4] = std::array::from_fn(|i| _mm256_loadu_ps(block.as_ptr().add(8 * i)));
         let abs = v.map(|v| _mm256_andnot_ps(sign, v));
         let m = _mm256_max_ps(_mm256_max_ps(abs[0], abs[1]), _mm256_max_ps(abs[2], abs[3]));
-        let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
-        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-        let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+        let amax = hmax_ps(m);
         let scale = amax / 127.0;
         let inv = _mm256_set1_ps(if scale != 0.0 { 1.0 / scale } else { 0.0 });
         let q = v.map(|v| {
             let p = _mm256_mul_ps(v, inv);
             _mm256_cvttps_epi32(_mm256_add_ps(p, _mm256_or_ps(_mm256_and_ps(p, sign), half)))
         });
-        let q = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
-        let q = _mm256_permutevar8x32_epi32(q, order);
+        let q = pack_i32_to_i8(q);
         _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, q);
         let d = f16::from_f32(scale).to_f32();
         a.d.push(d);
