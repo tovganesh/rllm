@@ -96,7 +96,7 @@ Remaining limitations:
 4. **Small models rarely write `[n]` citations.** SmolLM2-135M answers correctly from the sources but usually without citation markers; the response then carries a warning. Dense thresholds are calibrated only for bge-small-en-v1.5 and all-MiniLM-L6-v2. The reranker is lexical, not a neural cross-encoder.
 5. **No authentication, per-client rate limiting or TLS** — put rllm behind a reverse proxy for anything exposed. A single engine thread serves one model per process.
 6. **The prefix cache shares whole blocks only** (no copy-on-write of partial blocks), and only exact prefixes: RAG prompts whose retrieved passages differ reuse just the instructions before them.
-7. **Windows is lightly tested.** It builds and passes the unit tests with the MSVC toolchain (also in CI), but the tests that need GGUF files have not been run there and its speed has not been measured. On non-Apple CPUs the default thread count is every logical processor (SMT siblings and Intel E-cores included), which may not be the fastest setting; pass `--threads` to choose. See [docs/HANDOVER.md](docs/HANDOVER.md).
+7. **Windows is lightly tested.** It builds and passes the unit tests with the MSVC toolchain (also in CI), and the SmolLM2 and Llama-3.2-1B tests pass there. The Qwen, Gemma and embedding model tests have not been run on it. On an i9-13900H it is slower than llama.cpp (1B: 0.66–0.90x, SmolLM2: 0.38–0.56x; see [BENCHMARKS](docs/BENCHMARKS.md)). On non-Apple CPUs the default thread count is every logical processor (SMT siblings and Intel E-cores included), which may not be the fastest setting; pass `--threads` to choose. See [docs/HANDOVER.md](docs/HANDOVER.md).
 
 ---
 
