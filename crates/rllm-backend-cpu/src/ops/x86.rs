@@ -61,6 +61,40 @@ pub fn has_vnni512() -> bool {
     })
 }
 
+/// Whether the CPU has AVX-VNNI, the VEX encoding of 256-bit `vpdpbusd` (Intel client CPUs
+/// since Alder Lake, which have no AVX-512; also Sapphire Rapids and Zen 5).
+pub fn has_avx_vnni() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        has_avx2() && std::arch::is_x86_feature_detected!("avxvnni") && std::env::var_os("RLLM_NO_VNNI").is_none()
+    })
+}
+
+/// The instruction set of the tile kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileIsa {
+    Avx2,
+    /// 256-bit `vpdpbusd`, VEX-encoded ([`has_avx_vnni`]).
+    AvxVnni,
+    /// 256-bit `vpdpbusd`, AVX-512VL ([`has_vnni`]).
+    Vnni256,
+    /// 512-bit `vpdpbusd` ([`has_vnni512`]).
+    Vnni512,
+}
+
+/// The tile kernels used on this CPU (which must have AVX2).
+pub fn tile_isa() -> TileIsa {
+    if has_vnni512() {
+        TileIsa::Vnni512
+    } else if has_vnni() {
+        TileIsa::Vnni256
+    } else if has_avx_vnni() {
+        TileIsa::AvxVnni
+    } else {
+        TileIsa::Avx2
+    }
+}
+
 /// The CPU family (base + extended) on AMD CPUs, `None` on other vendors.
 fn amd_family() -> Option<u32> {
     // SAFETY: CPUID is available on every x86_64 CPU. (`__cpuid` is a safe function in

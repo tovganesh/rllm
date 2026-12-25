@@ -10,7 +10,7 @@ Status as of 2026-12-19 (main at PR #48; PR #49 open). This note is for whoever 
 - **Models:** LLaMA, Qwen2/2.5, Qwen3 (dense) and Gemma 3 (text) GGUF chat models, plus BERT embedding models. All are checked against llama.cpp for perplexity, greedy output and embeddings. See [README](../README.md#-project-status).
 - **Weight formats:** F32, F16, BF16 (converted to F32), Q8_0, Q4_0, Q4_1, Q5_0 (expanded to Q8_0), Q5_1, Q4_K, Q5_K and Q6_K.
 - **Backends:**
-  - CPU: NEON / SDOT / i8mm on `aarch64`; AVX2 and AVX-512 VNNI on x86_64.
+  - CPU: NEON / SDOT / i8mm on `aarch64`; AVX2, AVX-VNNI and AVX-512 VNNI on x86_64.
   - Metal: Apple GPU.
   - CUDA: none.
 - **Apple M4:** most of the tuning since PR #38 happened here. CPU and Metal are at parity with llama.cpp or ahead in most tables ([BENCHMARKS](BENCHMARKS.md)).
@@ -84,8 +84,8 @@ Everything is in `crates/rllm-backend-cpu/src/`.
 | --- | --- |
 | `backend.rs` | `pack_weight` chooses each weight's layout at load. On x86 with AVX2, Q8_0 / Q4_0 / Q4_K / Q6_K become 8-row interleaved tiles (`DType::*x8`). **Q5_K, Q4_1 and Q5_1 are requantized to Q8_0 tiles** (`requantize_to_q8_0`), which costs memory and adds a small rounding error. `linear` then picks the kernel path per batch size. |
 | `ops/tiles.rs` | Packing and unpacking of the 8-row tiles, and `linear` over them. |
-| `ops/x86.rs` | AVX2 / FMA / F16C kernels: the tile kernels (8 weight rows × up to 4 activation rows, broadcast 4-byte activation chunks), int8 dots, F16 weights, F16 KV attention, F32 dots. `has_avx2()`, `has_vnni()` and the 512-bit selection live here. |
-| `ops/x86_vnni.rs` | AVX-512 VNNI (`vpdpbusd`) tile kernels: 256-bit, and 512-bit `*_z` (weights permuted once at load). 512-bit is used only on AMD family ≥ 0x1A (Zen 5); it was slower on Zen 4 and Intel 6975P. |
+| `ops/x86.rs` | AVX2 / FMA / F16C kernels: the tile kernels (8 weight rows × up to 4 activation rows, broadcast 4-byte activation chunks), int8 dots, F16 weights, F16 KV attention, F32 dots. The CPU detection (`has_avx2()`, `has_vnni()`, `has_avx_vnni()`, the 512-bit selection) and `tile_isa()`, which picks the tile kernels, live here. |
+| `ops/x86_vnni.rs` | VNNI (`vpdpbusd`) tile kernels: 256-bit, with one body compiled for AVX-512VL and for AVX-VNNI (`*_vex`), and 512-bit `*_z` (weights permuted once at load). 512-bit is used only on AMD family ≥ 0x1A (Zen 5); it was slower on Zen 4 and Intel 6975P. |
 | `ops/qdot.rs` | Activation quantization (Q8 / Q8_K) and `linear_quantized` dispatch for the non-tiled formats. |
 | `ops/kdot.rs` | K-quant dot products (NEON and AVX2). |
 | `ops/qx1.rs`, `ops/kmm.rs`, `ops/repack.rs` | ARM-only kernels (Q4_1 / Q5_1, the i8mm K-quant GEMM, repacked Q4_0). On x86 only their scalar fallbacks build. |
@@ -93,8 +93,8 @@ Everything is in `crates/rllm-backend-cpu/src/`.
 | `threads.rs`, `pool.rs` | Thread counts, the spinning decode pool (`RLLM_SPIN_US`), and `run_large`, an all-core Rayon pool for big GEMMs. |
 
 Runtime switches (environment variables):
-- `RLLM_NO_VNNI`: force the AVX2 tile kernels.
-- `RLLM_VNNI256` / `RLLM_VNNI512`: force 256- or 512-bit VNNI.
+- `RLLM_NO_VNNI`: force the AVX2 tile kernels (turns off AVX-VNNI and AVX-512 VNNI).
+- `RLLM_VNNI256` / `RLLM_VNNI512`: force 256- or 512-bit AVX-512 VNNI.
 - `RLLM_SPIN_US`: how long decode workers spin before sleeping.
 - `RLLM_TASK_BYTES`: work per task (default 128 KiB of weights).
 - `RAYON_NUM_THREADS` or `--threads`: thread count.
@@ -104,7 +104,7 @@ Runtime switches (environment variables):
 
 1. **Native x86 tiles for Q5_K, Q4_1 and Q5_1.** Today they are requantized to Q8_0 at load. On ARM, native kernels gave +17–38% decode and 28–37% less weight memory (#45, #47). The ARM kernels in `kdot.rs` and `qx1.rs` show the maths; the x86 tile layout in `tiles.rs` / `x86.rs` shows the structure. Q4_1 / Q5_1 need the activation block sums for the offset (`Q8Activations.dsum`). Q5_K reuses the Q4_K tile with the fifth bits.
 2. **Thread count on hybrid and SMT CPUs.** On Windows, `available_parallelism()` includes hyperthreads and Intel E-cores. Kernels synchronise many times per token, so the slowest worker sets the pace. On Apple Silicon this was solved by using only the performance cores for decode and every core only for large GEMMs (`threads.rs` header). An x86 equivalent would use physical P-core detection: `GetLogicalProcessorInformationEx` with `EfficiencyClass` on Windows, and `/sys/devices/system/cpu/*/topology` plus `cpu_capacity` or CPUID leaf 0x1A on Linux. Measure `--threads` sweeps against llama.cpp at its best thread count first.
-3. **AVX-VNNI (VEX-encoded, 256-bit) for client CPUs.** Intel Alder Lake and later desktop CPUs have no AVX-512 but do have AVX-VNNI (`vpdpbusd` on ymm). `has_vnni()` checks only `avx512vnni`, so these CPUs use the slower AVX2 `vpmaddubsw` path. The 256-bit kernels in `x86_vnni.rs` could probably be compiled a second time with `target_feature(enable = "avxvnni")` (check the intrinsic's stability in Rust 1.89). This is likely the biggest single win on a Windows desktop.
+3. **AVX-VNNI for client CPUs: kernels done** (`*_vex` in `x86_vnni.rs`; micro-benchmarks in [BENCHMARKS](BENCHMARKS.md)). Still open: an A/B on real models, and the single-row integer dots in `kdot.rs` / `qdot.rs` (used when a matrix has no tile layout), which are still AVX2.
 4. **Small models (SmolLM2-135M).** Prompts run at 0.61–1.08x of llama.cpp and decode at 0.69–1.02x. The matrices are small (576-wide), so threads idle at the synchronisation points (about 25% spin in `perf`). Options: fewer threads for small matrices, fusing more work per synchronisation, or larger tasks.
 5. **Llama-1B decode on AVX-512 machines** runs at 0.78–1.05x. Profile it first; with ARM's #49 in mind, check unpacking cost against memory bandwidth.
 6. **AMX (Intel Sapphire Rapids and later Xeons).** llama.cpp uses AMX for Q8_0 / Q4_0 prompts there; on those runners its Q8_0 / Q4_0 prompt speed is about 3x its own Q4_K_M speed. This only matters for server CPUs.

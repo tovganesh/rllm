@@ -1,19 +1,21 @@
-//! AVX-512 VNNI versions of the x86 8-row tile kernels (see [`super::tiles`] for the
-//! layouts and [`super::x86`] for the AVX2 kernels they replace when
-//! [`super::x86::has_vnni`]).
+//! VNNI versions of the x86 8-row tile kernels (see [`super::tiles`] for the layouts and
+//! [`super::x86`] for the AVX2 kernels they replace when [`super::x86::has_vnni`] or
+//! [`super::x86::has_avx_vnni`]).
 //!
 //! `vpdpbusd` multiplies unsigned by signed bytes and adds groups of four products into
 //! 32-bit lanes in one instruction, replacing AVX2's `maddubs` → `madd` → `add` (and
-//! with no 16-bit saturation, so no pairing limits). The kernels use 256-bit (AVX-512VL)
-//! encodings: the 8-row chunks are 32 bytes, and VL gives 32 vector registers for the
-//! per-row accumulators. Weights that are unsigned (Q4_0 / Q4_K nibbles, Q6_K's 6-bit
+//! with no 16-bit saturation, so no pairing limits). The kernels are 256 bits wide, as the
+//! 8-row chunks are 32 bytes. Each has one body, compiled for two encodings
+//! ([`Dpbusd`]): AVX-512VL ([`Evex`], 32 vector registers for the per-row accumulators)
+//! and AVX-VNNI ([`Vex`], `*_vex`, 16 registers) for client CPUs without AVX-512 (Intel
+//! Alder Lake and later). Weights that are unsigned (Q4_0 / Q4_K nibbles, Q6_K's 6-bit
 //! values) go in the unsigned operand directly; Q8_0's signed weights take the
 //! activations shifted to unsigned (`a + 128`) and subtract `128 · Σw` per block.
 //! Sub-block scales are applied with one `vpmulld` per sub-block.
 //!
 //! # Safety
 //!
-//! Callers must have checked [`super::x86::has_vnni`]; slice bounds are asserted.
+//! Callers must have checked the CPU features each kernel enables; slice bounds are asserted.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -25,11 +27,62 @@ use std::arch::x86_64::*;
 const Q8_0_BYTES: usize = 34;
 const Q4_0_BYTES: usize = 18;
 
-/// `acc + Σ_4 a_u8 · b_i8` per 32-bit lane.
-#[inline(always)]
-unsafe fn dp(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
-    _mm256_dpbusd_epi32(acc, a, b)
+/// A 256-bit encoding of `vpdpbusd`: `acc + Σ_4 a_u8 · b_i8` per 32-bit lane.
+trait Dpbusd {
+    unsafe fn dp(acc: __m256i, a: __m256i, b: __m256i) -> __m256i;
 }
+
+/// AVX-512 VNNI + VL.
+struct Evex;
+impl Dpbusd for Evex {
+    #[inline(always)]
+    unsafe fn dp(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        _mm256_dpbusd_epi32(acc, a, b)
+    }
+}
+
+/// AVX-VNNI.
+struct Vex;
+impl Dpbusd for Vex {
+    #[inline(always)]
+    unsafe fn dp(acc: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        _mm256_dpbusd_avx_epi32(acc, a, b)
+    }
+}
+
+/// Compiles a kernel body for both encodings. The bodies are `inline(always)`, so they
+/// take on the features of these wrappers.
+macro_rules! encodings {
+    ($body:ident, $acts:ty, $evex:ident, $vex:ident, $avx2:literal) => {
+        #[doc = concat!("[`super::x86::", $avx2, "`] with AVX-512 VNNI.")]
+        #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
+        pub unsafe fn $evex<const R: usize>(
+            grp: &[u8],
+            a: &$acts,
+            rows: [usize; R],
+            nb: usize,
+            out: &mut [[f32; 8]; R],
+        ) {
+            $body::<Evex, R>(grp, a, rows, nb, out)
+        }
+
+        #[doc = concat!("[`super::x86::", $avx2, "`] with AVX-VNNI.")]
+        #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+        pub unsafe fn $vex<const R: usize>(
+            grp: &[u8],
+            a: &$acts,
+            rows: [usize; R],
+            nb: usize,
+            out: &mut [[f32; 8]; R],
+        ) {
+            $body::<Vex, R>(grp, a, rows, nb, out)
+        }
+    };
+}
+encodings!(q8_0x8, Q8Activations, tile_q8_0x8, tile_q8_0x8_vex, "tile_q8_0x8");
+encodings!(q4_0x8, Q8Activations, tile_q4_0x8, tile_q4_0x8_vex, "tile_q4_0x8");
+encodings!(q4_kx8, Q8KActivations, tile_q4_kx8, tile_q4_kx8_vex, "tile_q4_kx8");
+encodings!(q6_kx8, Q8KActivations, tile_q6_kx8, tile_q6_kx8_vex, "tile_q6_kx8");
 
 /// Eight per-row bytes at `p` as 32-bit lanes (row `r` in lane `r`), unsigned or signed.
 #[inline(always)]
@@ -41,9 +94,9 @@ unsafe fn rows_i8_i32(p: *const u8) -> __m256i {
     _mm256_cvtepi8_epi32(_mm_loadl_epi64(p as *const __m128i))
 }
 
-/// [`super::x86::tile_q8_0x8`] with VNNI.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
-pub unsafe fn tile_q8_0x8<const R: usize>(
+/// Body of [`tile_q8_0x8`] / [`tile_q8_0x8_vex`].
+#[inline(always)]
+unsafe fn q8_0x8<D: Dpbusd, const R: usize>(
     grp: &[u8],
     a: &Q8Activations,
     rows: [usize; R],
@@ -64,10 +117,10 @@ pub unsafe fn tile_q8_0x8<const R: usize>(
         let mut wsum = _mm256_setzero_si256();
         for c in 0..8 {
             let w = _mm256_loadu_si256(blk.add(16 + 32 * c) as *const __m256i);
-            wsum = dp(wsum, bias, w);
+            wsum = D::dp(wsum, bias, w);
             for r in 0..R {
                 let y = bcast4(a.qs.as_ptr().add((rows[r] * nb + b) * QK + 4 * c));
-                isum[r] = dp(isum[r], _mm256_xor_si256(y, bias), w);
+                isum[r] = D::dp(isum[r], _mm256_xor_si256(y, bias), w);
             }
         }
         for r in 0..R {
@@ -81,9 +134,9 @@ pub unsafe fn tile_q8_0x8<const R: usize>(
     }
 }
 
-/// [`super::x86::tile_q4_0x8`] with VNNI; `a` must carry per-block sums.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
-pub unsafe fn tile_q4_0x8<const R: usize>(
+/// Body of [`tile_q4_0x8`] / [`tile_q4_0x8_vex`]; `a` must carry per-block sums.
+#[inline(always)]
+unsafe fn q4_0x8<D: Dpbusd, const R: usize>(
     grp: &[u8],
     a: &Q8Activations,
     rows: [usize; R],
@@ -106,8 +159,8 @@ pub unsafe fn tile_q4_0x8<const R: usize>(
             let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
             for r in 0..R {
                 let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK + 4 * c);
-                isum[r] = dp(isum[r], lo, bcast4(ap));
-                isum[r] = dp(isum[r], hi, bcast4(ap.add(16)));
+                isum[r] = D::dp(isum[r], lo, bcast4(ap));
+                isum[r] = D::dp(isum[r], hi, bcast4(ap.add(16)));
             }
         }
         for r in 0..R {
@@ -122,9 +175,9 @@ pub unsafe fn tile_q4_0x8<const R: usize>(
     }
 }
 
-/// [`super::x86::tile_q4_kx8`] with VNNI.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
-pub unsafe fn tile_q4_kx8<const R: usize>(
+/// Body of [`tile_q4_kx8`] / [`tile_q4_kx8_vex`].
+#[inline(always)]
+unsafe fn q4_kx8<D: Dpbusd, const R: usize>(
     grp: &[u8],
     a: &Q8KActivations,
     rows: [usize; R],
@@ -153,8 +206,8 @@ pub unsafe fn tile_q4_kx8<const R: usize>(
                 let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
                 for r in 0..R {
                     let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 64 * j + 4 * t);
-                    lo32[r] = dp(lo32[r], lo, bcast4(ap));
-                    hi32[r] = dp(hi32[r], hi, bcast4(ap.add(32)));
+                    lo32[r] = D::dp(lo32[r], lo, bcast4(ap));
+                    hi32[r] = D::dp(hi32[r], hi, bcast4(ap.add(32)));
                 }
             }
             let sc_lo = rows_u8_i32(blk.add(32 + 16 * j));
@@ -190,9 +243,9 @@ pub unsafe fn tile_q4_kx8<const R: usize>(
     }
 }
 
-/// [`super::x86::tile_q6_kx8`] with VNNI.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
-pub unsafe fn tile_q6_kx8<const R: usize>(
+/// Body of [`tile_q6_kx8`] / [`tile_q6_kx8_vex`].
+#[inline(always)]
+unsafe fn q6_kx8<D: Dpbusd, const R: usize>(
     grp: &[u8],
     a: &Q8KActivations,
     rows: [usize; R],
@@ -241,11 +294,14 @@ pub unsafe fn tile_q6_kx8<const R: usize>(
                     for r in 0..R {
                         let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 128 * h + 4 * t);
                         for g in 0..4 {
-                            g32[r][g] = dp(g32[r][g], v[g], bcast4(ap.add(32 * g)));
+                            g32[r][g] = D::dp(g32[r][g], v[g], bcast4(ap.add(32 * g)));
                         }
                     }
                 }
-                let sc: [__m256i; 4] = std::array::from_fn(|g| rows_i8_i32(blk.add(16 + 8 * (8 * h + q + 2 * g))));
+                let mut sc = [_mm256_setzero_si256(); 4];
+                for (g, v) in sc.iter_mut().enumerate() {
+                    *v = rows_i8_i32(blk.add(16 + 8 * (8 * h + q + 2 * g)));
+                }
                 for (s, g) in isum.iter_mut().zip(&g32) {
                     for (&gv, &scv) in g.iter().zip(&sc) {
                         *s = _mm256_add_epi32(*s, _mm256_mullo_epi32(gv, scv));
@@ -254,7 +310,10 @@ pub unsafe fn tile_q6_kx8<const R: usize>(
             }
         }
         // -32 · Σ_sb sc[sb][row] · bsum[sb], two sub-blocks per madd.
-        let scp: [__m256i; 8] = std::array::from_fn(|p| row_pairs_i8_interleaved(blk.add(16 + 16 * p)));
+        let mut scp = [_mm256_setzero_si256(); 8];
+        for (p, v) in scp.iter_mut().enumerate() {
+            *v = row_pairs_i8_interleaved(blk.add(16 + 16 * p));
+        }
         for r in 0..R {
             let bs = a.bsums.as_ptr().add((rows[r] * nb + b) * 16);
             let mut corr = _mm256_setzero_si256();

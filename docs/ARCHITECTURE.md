@@ -41,7 +41,7 @@ flowchart TD
 
     subgraph ComputeLayer ["Backends"]
         Trait["Backend trait (rllm-core) ✅"]
-        CPU["rllm-backend-cpu ✅ (NEON SDOT / i8mm, Accelerate, AVX2 / AVX-512 VNNI)"]
+        CPU["rllm-backend-cpu ✅ (NEON SDOT / i8mm, Accelerate, AVX2 / AVX-VNNI / AVX-512 VNNI)"]
         Metal["rllm-backend-metal ✅ (MetalLlama executor)"]
         CUDA["rllm-backend-cuda 📋"]
     end
