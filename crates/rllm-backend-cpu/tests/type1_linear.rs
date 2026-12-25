@@ -1,5 +1,5 @@
 //! `Q4_1` / `Q5_1` linear layers through the backend (including `pack_weight`, which on
-//! x86_64 with AVX2 requantizes them to `Q8_0` tiles) against a dense reference.
+//! x86_64 with AVX2 repacks them into 8-row tiles) against a dense reference.
 
 use rllm_backend_cpu::{
     ops::quant::{dequantize_into, quantize_f32_to_q4_1, quantize_f32_to_q5_1},
@@ -37,6 +37,13 @@ fn type1_linear_matches_dense_reference() {
             Storage::Cpu(CpuStorage::from_bytes(bytes)),
         );
         let w = CpuBackend.pack_weight(&w).unwrap().unwrap_or(w);
+        // Kept at the source size, not converted to a larger format.
+        assert_eq!(
+            w.dtype().storage_bytes(n * k),
+            dtype.storage_bytes(n * k),
+            "{}",
+            w.dtype()
+        );
         for m in [1usize, 3, 40] {
             let xf = data(m * k, 2 + m);
             let x = Tensor::from_f32(&xf, Shape::new(vec![m, k]), Device::Cpu).unwrap();
@@ -45,7 +52,7 @@ fn type1_linear_matches_dense_reference() {
                 for j in 0..n {
                     let want: f32 = (0..k).map(|t| xf[i * k + t] * dense[j * k + t]).sum();
                     let scale: f32 = (0..k).map(|t| (xf[i * k + t] * dense[j * k + t]).abs()).sum();
-                    // Q8 activations (and Q8_0 weights on x86): ~1% of the absolute sum.
+                    // Q8 activations: ~1% of the absolute sum.
                     assert!(
                         (y[i * n + j] - want).abs() <= 0.01 * scale,
                         "{dtype} m={m} [{i},{j}]: {} vs {want}",

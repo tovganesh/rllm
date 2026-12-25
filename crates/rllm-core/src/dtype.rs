@@ -49,6 +49,12 @@ pub enum DType {
     /// of nibble bytes (byte `i` of a row's block holds values `i` and `16 + i`). Same
     /// size as `Q4_0`.
     Q4_0x8,
+    /// CPU-internal (x86) repacked `Q4_1`: as [`DType::Q4_0x8`] with the rows' f16 offsets
+    /// after their scales. Same size as `Q4_1`.
+    Q4_1x8,
+    /// CPU-internal (x86) repacked `Q5_1`: as [`DType::Q4_1x8`], then one 32-byte chunk of
+    /// all eight rows' fifth bits. Same size as `Q5_1`.
+    Q5_1x8,
     /// CPU-internal (x86) repacked `Q4_K`: groups of eight rows; per 256-value
     /// super-block the rows' scales, unpacked 6-bit sub-block scales and mins, then 4-byte
     /// chunks of all eight rows' nibbles. 148 bytes per row and super-block (`Q4_K`: 144).
@@ -82,6 +88,8 @@ impl DType {
             | DType::Q4_0x4
             | DType::Q8_0x8
             | DType::Q4_0x8
+            | DType::Q4_1x8
+            | DType::Q5_1x8
             | DType::Q4_Kx8
             | DType::Q5_Kx8
             | DType::Q6_Kx8 => 0,
@@ -103,6 +111,8 @@ impl DType {
                 | DType::Q4_0x4
                 | DType::Q8_0x8
                 | DType::Q4_0x8
+                | DType::Q4_1x8
+                | DType::Q5_1x8
                 | DType::Q4_Kx8
                 | DType::Q5_Kx8
                 | DType::Q6_Kx8
@@ -114,8 +124,8 @@ impl DType {
         match self {
             DType::Q4_0 | DType::Q4_0x4 | DType::Q4_0x8 => Some((32, 18)),
             DType::Q5_0 => Some((32, 22)),
-            DType::Q4_1 => Some((32, 20)),
-            DType::Q5_1 => Some((32, 24)),
+            DType::Q4_1 | DType::Q4_1x8 => Some((32, 20)),
+            DType::Q5_1 | DType::Q5_1x8 => Some((32, 24)),
             DType::Q6_K | DType::Q6_Kx8 => Some((256, 210)),
             DType::Q4_Kx8 => Some((256, 148)),
             DType::Q5_Kx8 => Some((256, 180)),
@@ -156,6 +166,8 @@ impl std::fmt::Display for DType {
             DType::Q4_0x4 => write!(f, "q4_0x4"),
             DType::Q8_0x8 => write!(f, "q8_0x8"),
             DType::Q4_0x8 => write!(f, "q4_0x8"),
+            DType::Q4_1x8 => write!(f, "q4_1x8"),
+            DType::Q5_1x8 => write!(f, "q5_1x8"),
             DType::Q4_Kx8 => write!(f, "q4_kx8"),
             DType::Q5_Kx8 => write!(f, "q5_kx8"),
             DType::Q6_Kx8 => write!(f, "q6_kx8"),

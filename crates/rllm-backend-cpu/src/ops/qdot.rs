@@ -42,6 +42,16 @@ pub fn quantize_activations(x: &[f32]) -> Q8Activations {
 /// Like [`quantize_activations`], computing per-block sums only when `with_sums`
 /// (needed by the Q4_0 four-row kernel).
 pub fn quantize_activations_impl(x: &[f32], with_sums: bool) -> Q8Activations {
+    #[cfg(target_arch = "x86_64")]
+    if super::x86::has_avx2() {
+        // SAFETY: AVX2/F16C detected at run time.
+        return unsafe { super::x86::quantize_q8_0(x, with_sums) };
+    }
+    scalar_quantize_activations(x, with_sums)
+}
+
+/// Portable reference implementation of [`quantize_activations_impl`].
+fn scalar_quantize_activations(x: &[f32], with_sums: bool) -> Q8Activations {
     debug_assert_eq!(x.len() % QK, 0);
     let nb = x.len() / QK;
     let mut d = Vec::with_capacity(nb);
@@ -664,6 +674,78 @@ pub fn linear_quantized(fmt: QFormat, weight: &[u8], x: &[f32], out: &mut [f32],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The AVX2 activation quantizer against the portable one: exact halves (rounded away
+    /// from zero), their neighbours, zeros, tiny and huge blocks, and random values.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_activation_quantizer_is_bit_identical() {
+        if !crate::ops::x86::has_avx2() {
+            eprintln!("skipping: no AVX2");
+            return;
+        }
+        let mut x = vec![0f32; QK];
+        // amax = 127 makes the scale 1, so these values are rounded as they are.
+        for half in 0..127 {
+            let h = half as f32 + 0.5;
+            let mut block = [
+                h,
+                -h,
+                h.next_up(),
+                -h.next_up(),
+                h.next_down(),
+                -h.next_down(),
+                0.0,
+                -0.0,
+            ]
+            .repeat(4);
+            block[half % QK] = if half % 2 == 0 { 127.0 } else { -127.0 };
+            x.extend(block);
+        }
+        let mut s = 1u32;
+        for i in 0..200 * QK {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let unit = (s >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+            x.push(unit * [1.0, 1e-6, 3e4, 1e-30, 12.5][i / QK % 5]);
+        }
+        for with_sums in [false, true] {
+            let want = scalar_quantize_activations(&x, with_sums);
+            // SAFETY: AVX2 checked above.
+            let got = unsafe { crate::ops::x86::quantize_q8_0(&x, with_sums) };
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(got.qs, want.qs);
+            assert_eq!(got.sums, want.sums);
+            assert_eq!(bits(&got.d), bits(&want.d));
+            assert_eq!(bits(&got.dsum), bits(&want.dsum));
+        }
+    }
+
+    /// `cargo test --release -p rllm-backend-cpu --lib activation_quantizer_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn activation_quantizer_bench() {
+        let x: Vec<f32> = (0..128 * 576)
+            .map(|i| ((i * 7919) % 2001) as f32 / 300.0 - 3.3)
+            .collect();
+        type Quantizer = fn(&[f32], bool) -> Q8Activations;
+        for (name, f) in [
+            ("portable", scalar_quantize_activations as Quantizer),
+            ("selected", quantize_activations_impl),
+        ] {
+            for with_sums in [false, true] {
+                let mut t: Vec<f64> = (0..301)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        std::hint::black_box(f(&x, with_sums));
+                        t.elapsed().as_secs_f64() * 1e6
+                    })
+                    .collect();
+                t.sort_by(f64::total_cmp);
+                println!("{name} sums={with_sums}: {:.0} us for 128 x 576 (median)", t[150]);
+            }
+        }
+    }
+
     use crate::ops::quant::{dequantize_q4_0, dequantize_q8_0, quantize_f32_to_q4_0};
 
     fn q8_0_weights(x: &[f32]) -> Vec<u8> {
