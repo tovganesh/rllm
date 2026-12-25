@@ -752,50 +752,100 @@ pub(super) unsafe fn bcast4(p: *const i8) -> __m256i {
     _mm256_set1_epi32((p as *const i32).read_unaligned())
 }
 
-/// One 8-row `Q4_Kx8` group (see [`super::tiles`]) against `Q8_K` activation rows
+/// The fifth bits of sub-blocks `2j` and `2j + 1` (bits `2j` and `2j + 1` of `qh`), as 16
+/// in each byte.
+#[inline(always)]
+pub(super) unsafe fn q5_fifth(qh: __m256i, j: usize) -> (__m256i, __m256i) {
+    let m16 = _mm256_set1_epi8(0x10);
+    let (lo, hi) = match j {
+        0 => (_mm256_slli_epi16::<4>(qh), _mm256_slli_epi16::<3>(qh)),
+        1 => (_mm256_slli_epi16::<2>(qh), _mm256_slli_epi16::<1>(qh)),
+        2 => (qh, _mm256_srli_epi16::<1>(qh)),
+        _ => (_mm256_srli_epi16::<2>(qh), _mm256_srli_epi16::<3>(qh)),
+    };
+    (_mm256_and_si256(lo, m16), _mm256_and_si256(hi, m16))
+}
+
+/// Weight values of chunk `8j + t` of a `Q4_Kx8` / `Q5_Kx8` super-block: sub-blocks `2j`
+/// (low nibbles) and `2j + 1` (high), with `Q5_K`'s fifth bits.
+#[inline(always)]
+pub(super) unsafe fn q45_values<const Q5: bool>(blk: *const u8, j: usize, t: usize) -> (__m256i, __m256i) {
+    let m4 = _mm256_set1_epi8(0x0F);
+    let w = _mm256_loadu_si256(blk.add(160 + 32 * (8 * j + t)) as *const __m256i);
+    let lo = _mm256_and_si256(w, m4);
+    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
+    if !Q5 {
+        return (lo, hi);
+    }
+    let (fl, fh) = q5_fifth(_mm256_loadu_si256(blk.add(1184 + 32 * t) as *const __m256i), j);
+    (_mm256_or_si256(lo, fl), _mm256_or_si256(hi, fh))
+}
+
+/// Adds sub-blocks `2j` and `2j + 1` of a `Q4_Kx8` / `Q5_Kx8` super-block, times their
+/// scales, to each activation row's `isum`. `ap` points at the rows' super-blocks.
+#[inline(always)]
+unsafe fn q45_sub_blocks<const Q5: bool, const R: usize>(
+    blk: *const u8,
+    j: usize,
+    ap: &[*const i8; R],
+    isum: &mut [__m256i; R],
+) {
+    let sc_lo = row_pairs_u8(blk.add(32 + 16 * j));
+    let sc_hi = row_pairs_u8(blk.add(40 + 16 * j));
+    // 16-bit sums hold 8 chunks of 4-bit values (8 · 2 · 15 · 127 = 30,480) but only 4 of
+    // 5-bit ones (4 · 2 · 31 · 127 = 31,496).
+    let run = if Q5 { 4 } else { 8 };
+    for t0 in (0..8).step_by(run) {
+        let mut lo16 = [_mm256_setzero_si256(); R];
+        let mut hi16 = [_mm256_setzero_si256(); R];
+        for t in t0..t0 + run {
+            let (lo, hi) = q45_values::<Q5>(blk, j, t);
+            for r in 0..R {
+                let ap = ap[r].add(64 * j + 4 * t);
+                lo16[r] = _mm256_add_epi16(lo16[r], _mm256_maddubs_epi16(lo, bcast4(ap)));
+                hi16[r] = _mm256_add_epi16(hi16[r], _mm256_maddubs_epi16(hi, bcast4(ap.add(32))));
+            }
+        }
+        for r in 0..R {
+            let s = _mm256_add_epi32(_mm256_madd_epi16(lo16[r], sc_lo), _mm256_madd_epi16(hi16[r], sc_hi));
+            isum[r] = _mm256_add_epi32(isum[r], s);
+        }
+    }
+}
+
+/// One 8-row `Q4_Kx8` (`Q5 = false`) or `Q5_Kx8` group (see [`super::tiles`]) against `Q8_K` activation rows
 /// `rows` (`nb` super-blocks each); see [`tile_q8_0x8`]. Per sub-block, eight `maddubs`
 /// of nibbles (at most 2·15·127 each) are summed in 16-bit lanes, then multiplied by the
 /// rows' sub-block scales with `madd`; the mins use the activation sums.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn tile_q4_kx8<const R: usize>(
+pub unsafe fn tile_q45_kx8<const Q5: bool, const R: usize>(
     grp: &[u8],
     a: &Q8KActivations,
     rows: [usize; R],
     nb: usize,
     out: &mut [[f32; 8]; R],
 ) {
-    const SB: usize = 8 * 148;
-    assert!(grp.len() >= nb * SB);
+    let sb = 8 * if Q5 { 180 } else { 148 };
+    assert!(grp.len() >= nb * sb);
     for &r in &rows {
         assert!(a.qs.len() >= (r + 1) * nb * QK_K && a.d.len() >= (r + 1) * nb && a.bsums.len() >= (r + 1) * nb * 16);
     }
-    let m4 = _mm256_set1_epi8(0x0F);
     let mut acc = [_mm256_setzero_ps(); R];
     for b in 0..nb {
-        let blk = grp.as_ptr().add(b * SB);
+        let blk = grp.as_ptr().add(b * sb);
         let dw = _mm256_cvtph_ps(_mm_loadu_si128(blk as *const __m128i));
         let dmw = _mm256_cvtph_ps(_mm_loadu_si128(blk.add(16) as *const __m128i));
         let mut isum = [_mm256_setzero_si256(); R];
-        // Sub-blocks 2j (low nibbles of chunks 8j..8j + 8) and 2j + 1 (high nibbles),
-        // from one load per chunk.
-        for j in 0..4 {
-            let mut lo16 = [_mm256_setzero_si256(); R];
-            let mut hi16 = [_mm256_setzero_si256(); R];
-            for t in 0..8 {
-                let w = _mm256_loadu_si256(blk.add(160 + 32 * (8 * j + t)) as *const __m256i);
-                let lo = _mm256_and_si256(w, m4);
-                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(w), m4);
-                for r in 0..R {
-                    let ap = a.qs.as_ptr().add((rows[r] * nb + b) * QK_K + 64 * j + 4 * t);
-                    lo16[r] = _mm256_add_epi16(lo16[r], _mm256_maddubs_epi16(lo, bcast4(ap)));
-                    hi16[r] = _mm256_add_epi16(hi16[r], _mm256_maddubs_epi16(hi, bcast4(ap.add(32))));
-                }
-            }
-            let sc_lo = row_pairs_u8(blk.add(32 + 16 * j));
-            let sc_hi = row_pairs_u8(blk.add(40 + 16 * j));
-            for r in 0..R {
-                let s = _mm256_add_epi32(_mm256_madd_epi16(lo16[r], sc_lo), _mm256_madd_epi16(hi16[r], sc_hi));
-                isum[r] = _mm256_add_epi32(isum[r], s);
+        let ap: [*const i8; R] = rows.map(|r| a.qs.as_ptr().add((r * nb + b) * QK_K));
+        if Q5 {
+            // Literal `j`, so that the fifth bits' shift counts are constants.
+            q45_sub_blocks::<Q5, R>(blk, 0, &ap, &mut isum);
+            q45_sub_blocks::<Q5, R>(blk, 1, &ap, &mut isum);
+            q45_sub_blocks::<Q5, R>(blk, 2, &ap, &mut isum);
+            q45_sub_blocks::<Q5, R>(blk, 3, &ap, &mut isum);
+        } else {
+            for j in 0..4 {
+                q45_sub_blocks::<Q5, R>(blk, j, &ap, &mut isum);
             }
         }
         // Σ_sb min[sb][row] · (sum of the sub-block's activations), two sub-blocks per madd.

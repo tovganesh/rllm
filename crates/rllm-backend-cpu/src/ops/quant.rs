@@ -471,15 +471,6 @@ pub fn dequantize_q5_k(src: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Requantizes `Q5_K` data to `Q8_0` (via F32; lossy, one rounding per value).
-pub fn q5_k_to_q8_0(src: &[u8]) -> Vec<u8> {
-    let mut dense = vec![0f32; src.len() / 176 * QK_K];
-    dequantize_q5_k(src, &mut dense);
-    let mut out = vec![0u8; dense.len() / 32 * 34];
-    quantize_f32_to_q8_0(&dense, &mut out);
-    out
-}
-
 /// Dequantizes `Q6_K` super-blocks (256 values / 210 bytes) into `out`.
 pub fn dequantize_q6_k(src: &[u8], out: &mut [f32]) {
     for (block, y) in src.chunks_exact(210).zip(out.chunks_exact_mut(QK_K)) {

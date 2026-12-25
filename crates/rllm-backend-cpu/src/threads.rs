@@ -285,7 +285,7 @@ mod tests {
     fn detected_counts_fit_the_machine() {
         if let Some(c) = hybrid_cores() {
             eprintln!("{c:?}");
-            assert!(c.performance > 0 && c.efficiency > 0);
+            assert!(c.performance > 0, "{c:?}"); // macOS VMs report no efficiency cores
             assert!(c.performance + c.efficiency <= all_cores());
             assert_eq!(default_decode_threads(), c.performance);
         } else {

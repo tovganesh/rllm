@@ -5,7 +5,7 @@ use crate::ops::{
     norm::rms_norm_f32,
     paged_attn::{paged_attention_kv_group, KvData},
     qdot::{gemv_quantized, linear_quantized, QFormat},
-    quant::{dequantize_into, gemv_q4_0_f32, gemv_q8_0_f32, q5_0_to_q8_0, q5_k_to_q8_0},
+    quant::{dequantize_into, gemv_q4_0_f32, gemv_q8_0_f32, q5_0_to_q8_0},
     repack::{dequantize_q4_0x4_group, dequantize_q4_0x4_row, gemm_q4_0x4, gemv_q4_0x4, has_i8mm, repack_q4_0},
     rope::rope_f32,
     softmax::softmax_inplace,
@@ -149,7 +149,10 @@ impl Backend for CpuBackend {
 
         let dtype = w.dtype();
         let fmt = QFormat::from_dtype(dtype);
-        let tiled = matches!(dtype, DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_Kx8 | DType::Q6_Kx8);
+        let tiled = matches!(
+            dtype,
+            DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_Kx8 | DType::Q5_Kx8 | DType::Q6_Kx8
+        );
         if fmt.is_none() && !tiled && !matches!(dtype, DType::Q4_0x4 | DType::F16) {
             return Err(RllmError::UnsupportedOp {
                 op: "linear",
@@ -255,9 +258,9 @@ impl Backend for CpuBackend {
     /// Repacks `Q4_0` matrices with a multiple of 4 rows into interleaved `Q4_0x4`
     /// (aarch64), expands `Q5_0` losslessly to `Q8_0` (the SDOT Q8_0 kernel is ~1.75x
     /// faster than unpacking 5-bit values on an M4, at 34 instead of 22 bytes per block),
-    /// and on x86_64 with AVX2 repacks `Q8_0` / `Q4_0` / `Q4_K` / `Q6_K` matrices with a
-    /// multiple of 8 rows into the 8-row tile layouts (see [`crate::ops::tiles`]).
-    /// `Q5_K`, `Q4_1` and `Q5_1` have no tile layout: there they are requantized to
+    /// and on x86_64 with AVX2 repacks `Q8_0` / `Q4_0` / `Q4_K` / `Q5_K` / `Q6_K` matrices with
+    /// a multiple of 8 rows into the 8-row tile layouts (see [`crate::ops::tiles`]).
+    /// `Q4_1` and `Q5_1` have no tile layout: there they are requantized to
     /// `Q8_0` and tiled (as the loader did before they had kernels); elsewhere they stay
     /// native.
     fn pack_weight(&self, w: &Tensor) -> Result<Option<Tensor>> {
@@ -287,7 +290,6 @@ impl Backend for CpuBackend {
             {
                 let (src_dtype, src) = match w.dtype() {
                     DType::Q5_0 => (DType::Q8_0, q5_0_to_q8_0(bytes()?)),
-                    DType::Q5_K => (DType::Q8_0, q5_k_to_q8_0(bytes()?)),
                     DType::Q4_1 | DType::Q5_1 => (DType::Q8_0, requantize_to_q8_0(w.dtype(), bytes()?)?),
                     d => (d, bytes()?.to_vec()),
                 };
@@ -434,7 +436,7 @@ impl Backend for CpuBackend {
                     dequantize_q4_0x4_row(bytes, hidden_dim, id as usize, dst);
                 }
             }
-            dtype @ (DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_Kx8 | DType::Q6_Kx8) => {
+            dtype @ (DType::Q8_0x8 | DType::Q4_0x8 | DType::Q4_Kx8 | DType::Q5_Kx8 | DType::Q6_Kx8) => {
                 let bytes = &table.storage().as_cpu()?.as_bytes()[table.offset()..];
                 for (dst, &id) in out_slice.chunks_exact_mut(hidden_dim).zip(ids) {
                     tiles::dequantize_row(dtype, bytes, hidden_dim, id as usize, dst);
