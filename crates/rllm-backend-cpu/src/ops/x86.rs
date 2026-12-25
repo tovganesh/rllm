@@ -448,6 +448,52 @@ pub unsafe fn widen_f16(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Quantizes activations to `Q8_0` blocks, bit-identical to the portable
+/// version for finite input, except in blocks below ~1e-36, where `1 / scale` overflows: their
+/// values can differ, but their stored scale is 0. `f32::round` (halves away
+/// from zero) is `trunc(v + copysign(0.5 - ulp, v))`; adding a full 0.5 would round
+/// 0.49999997 up.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn quantize_q8_0(x: &[f32], with_sums: bool) -> Q8Activations {
+    let nb = x.len() / QK;
+    let mut a = Q8Activations {
+        d: Vec::with_capacity(nb),
+        qs: vec![0i8; x.len()],
+        sums: Vec::with_capacity(if with_sums { nb } else { 0 }),
+        dsum: Vec::with_capacity(if with_sums { 2 * nb } else { 0 }),
+    };
+    let sign = _mm256_set1_ps(-0.0);
+    let half = _mm256_set1_ps(0.5f32.next_down());
+    // Undoes the per-128-bit-lane interleaving of the two packs.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (block, out) in x.as_chunks::<QK>().0.iter().zip(a.qs.as_chunks_mut::<QK>().0) {
+        let v: [__m256; 4] = std::array::from_fn(|i| _mm256_loadu_ps(block.as_ptr().add(8 * i)));
+        let abs = v.map(|v| _mm256_andnot_ps(sign, v));
+        let m = _mm256_max_ps(_mm256_max_ps(abs[0], abs[1]), _mm256_max_ps(abs[2], abs[3]));
+        let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+        let scale = amax / 127.0;
+        let inv = _mm256_set1_ps(if scale != 0.0 { 1.0 / scale } else { 0.0 });
+        let q = v.map(|v| {
+            let p = _mm256_mul_ps(v, inv);
+            _mm256_cvttps_epi32(_mm256_add_ps(p, _mm256_or_ps(_mm256_and_ps(p, sign), half)))
+        });
+        let q = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+        let q = _mm256_permutevar8x32_epi32(q, order);
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, q);
+        let d = f16::from_f32(scale).to_f32();
+        a.d.push(d);
+        if with_sums {
+            let pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), q);
+            let sum = hsum_i32(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
+            a.sums.push(sum);
+            a.dsum.extend_from_slice(&[d, d * sum as f32]);
+        }
+    }
+    a
+}
+
 /// Dot product of two F32 slices of equal length.
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
