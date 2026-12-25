@@ -14,7 +14,7 @@ Status as of 2026-12-19 (main at PR #48; PR #49 open). This note is for whoever 
   - Metal: Apple GPU.
   - CUDA: none.
 - **Apple M4:** most of the tuning since PR #38 happened here. CPU and Metal are at parity with llama.cpp or ahead in most tables ([BENCHMARKS](BENCHMARKS.md)).
-- **x86_64:** PRs #33–#37 added the x86 kernels, measured only on GitHub's 4-vCPU Linux runners. Llama-3.2-1B prompts run at 1.05–1.38x of llama.cpp and decode at 0.78–1.08x. SmolLM2-135M prompts run at 0.61–1.08x and decode at 0.69–1.02x. **rllm has never been built or run on Windows.**
+- **x86_64:** PRs #33–#37 added the x86 kernels, measured only on GitHub's 4-vCPU Linux runners. Llama-3.2-1B prompts run at 1.05–1.38x of llama.cpp and decode at 0.78–1.08x. SmolLM2-135M prompts run at 0.61–1.08x and decode at 0.69–1.02x. On Windows rllm builds and passes the unit tests (first checked 2026-12-25 on an Intel i9-13900H, now also in CI). The tests that need model files have not been run there, and there are no Windows speed measurements yet.
 
 Recent PRs, for context: #45 native Q5_K, #46 i8mm K-quant prompts, #47 native Q4_1 / Q5_1, #48 short-batch Q4_1 / Q5_1 GEMM, #49 Q5_1 decode. All of these are ARM / Metal work. On x86 these formats still go through the paths described in section 4.
 
@@ -23,7 +23,7 @@ Recent PRs, for context: #45 native Q5_K, #46 i8mm K-quant prompts, #47 native Q
 - **One PR per step.** Branch off `main` and don't stack PRs. They are squash-merged, so keep each PR focused.
 - **CI:** `.github/workflows/ci.yml` runs:
   - `cargo fmt --check`;
-  - `cargo clippy --all-targets -D warnings` and the tests on macOS arm64 (Metal tests included), Linux x86_64 and Linux arm64;
+  - `cargo clippy --all-targets -D warnings` and the tests on macOS arm64 (Metal tests included), Linux x86_64, Linux arm64 and Windows x86_64;
   - `cargo check` on the MSRV, Rust 1.89.
 
   CI pins Rust 1.99.1 (1.100 adds lints). `rustfmt.toml` sets `max_width = 120`. Report a PR as ready only once CI is green.
@@ -38,12 +38,12 @@ Recent PRs, for context: #45 native Q5_K, #46 i8mm K-quant prompts, #47 native Q
 ## 3. First steps on the Windows machine
 
 1. **Toolchain:** install the Visual Studio Build Tools (C++ workload), then `rustup` with the `x86_64-pc-windows-msvc` host. Run `rustup toolchain install 1.99.1 1.89` to match CI.
-2. **Build and test:** `cargo build --release`, then `cargo test --workspace`. Expect possible first-build problems in the dependencies (`ring` needs the MSVC toolchain).
-3. **Fix Windows build problems as their own PR.** Known platform-specific code:
+2. **Build and test:** `cargo build --release`, then `cargo test --workspace`. Both work without code changes (`ring` needs the MSVC toolchain).
+3. **Platform-specific code** to know about:
    - `rllm-server/src/lib.rs`: SIGTERM handling is `cfg(unix)`. Ctrl-C still works.
    - `rllm-backend-cpu/src/threads.rs`: performance-core detection exists only for macOS. On every other OS the default thread count is `available_parallelism()`, which counts all logical processors: SMT siblings, and on Intel 12th-gen+ hybrid CPUs the E-cores too. See item 2 in section 5.
    - Metal and Accelerate code is `cfg(target_os = "macos")` and does not build on Windows. With no vendor BLAS, quantized and F16 weights use the integer kernels at every batch size, and F32 weights use the portable GEMM.
-4. **Consider a CI job.** A `windows-latest` job in `ci.yml` (build and CPU tests) would keep Windows from regressing once it works.
+4. **CI:** the `windows-x86_64` job in `ci.yml` runs clippy and the tests on `windows-latest`.
 5. **Scripts:**
    - `scripts/*.py` are Python 3 and run on Windows.
    - The CI workflow snippets are bash. Use Git Bash, or WSL2 for a Linux setup identical to CI's.
