@@ -30,7 +30,8 @@ use std::time::Instant;
 #[command(about = "Enterprise-Grade LLM Inference & High-Performance RAG Engine in Rust", long_about = None)]
 struct Cli {
     /// CPU worker threads (default: performance cores on Apple Silicon, otherwise all
-    /// cores; RAYON_NUM_THREADS is also honoured)
+    /// cores, with fewer for decode on Intel hybrid CPUs under Windows; RAYON_NUM_THREADS
+    /// is also honoured)
     #[arg(long, global = true)]
     threads: Option<usize>,
 

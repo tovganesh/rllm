@@ -13,6 +13,12 @@
 //! Llama-3.2-1B Q8_0 128-token prompts on an M4 (4+6 cores) 391 -> 564 tok/s. Small
 //! ones stay on the performance cores (all cores made SmolLM2-135M 128-token prompts
 //! 35% slower).
+//!
+//! Intel hybrid CPUs on Windows size only the decode pool this way; the Rayon pool keeps
+//! every logical processor. Decode with all 20 threads of an i9-13900H (6+8 cores) was
+//! the slowest setting measured, because every step waits for each worker and some share
+//! a core or are preempted. Prompts are balanced by work stealing, and a Rayon pool of
+//! the 6 performance cores made Llama-3.2-1B Q4_K_M prompts 8% slower.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -26,9 +32,22 @@ static EXPLICIT: AtomicBool = AtomicBool::new(false);
 /// Multiply-adds from which an integer GEMM uses every core ([`run_large`]).
 pub const LARGE_GEMM_MACS: usize = 1 << 29;
 
-/// Number of performance cores on Apple Silicon, if the OS reports it.
+/// Physical cores by kind, on a CPU that has both performance and efficiency cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HybridCores {
+    performance: usize,
+    efficiency: usize,
+}
+
+/// Core counts of a hybrid CPU (Apple Silicon, or Intel 12th gen and later on
+/// Windows). `None` when all cores are alike or the OS does not say.
+fn hybrid_cores() -> Option<HybridCores> {
+    static CORES: OnceLock<Option<HybridCores>> = OnceLock::new();
+    *CORES.get_or_init(detect_hybrid_cores)
+}
+
 #[cfg(target_os = "macos")]
-fn macos_performance_cores() -> Option<usize> {
+fn detect_hybrid_cores() -> Option<HybridCores> {
     use std::ffi::{c_char, c_int, c_void};
     extern "C" {
         fn sysctlbyname(
@@ -51,26 +70,87 @@ fn macos_performance_cores() -> Option<usize> {
             0,
         )
     };
-    (rc == 0 && value > 0).then_some(value as usize)
+    (rc == 0 && value > 0).then(|| HybridCores {
+        performance: value as usize,
+        efficiency: all_cores().saturating_sub(value as usize),
+    })
 }
 
-/// Default worker count: performance cores on Apple Silicon, otherwise the available
-/// parallelism reported by the OS.
+#[cfg(windows)]
+fn detect_hybrid_cores() -> Option<HybridCores> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut c_void, len: *mut u32) -> i32;
+    }
+    let mut len = 0u32;
+    // SAFETY: a null buffer with length 0 only asks for the required size.
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    // u64 elements: the records hold pointer-sized fields.
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: the buffer has at least `len` writable, suitably aligned bytes.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr().cast(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    count_core_records(bytes.get(..len as usize)?)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn detect_hybrid_cores() -> Option<HybridCores> {
+    None
+}
+
+/// `RelationProcessorCore`: one record per physical core.
+#[cfg(any(windows, test))]
+const RELATION_PROCESSOR_CORE: u32 = 0;
+
+/// Counts the cores in a list of `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records:
+/// `Relationship: u32`, `Size: u32` (of the whole record), then for a core
+/// `Flags: u8`, `EfficiencyClass: u8` and fields not needed here. The cores with the
+/// highest class are the performance cores; `None` if there is only one class.
+#[cfg(any(windows, test))]
+fn count_core_records(mut records: &[u8]) -> Option<HybridCores> {
+    let mut classes = Vec::new();
+    while !records.is_empty() {
+        let word = |at: usize| Some(u32::from_ne_bytes(records.get(at..at + 4)?.try_into().ok()?));
+        let (relationship, size) = (word(0)?, word(4)? as usize);
+        if size < 10 || size > records.len() {
+            return None;
+        }
+        if relationship == RELATION_PROCESSOR_CORE {
+            classes.push(records[9]);
+        }
+        records = &records[size..];
+    }
+    let fastest = *classes.iter().max()?;
+    let performance = classes.iter().filter(|&&c| c == fastest).count();
+    let efficiency = classes.len() - performance;
+    (efficiency > 0).then_some(HybridCores {
+        performance,
+        efficiency,
+    })
+}
+
+/// Default size of the global Rayon pool: performance cores on Apple Silicon, otherwise
+/// the available parallelism reported by the OS.
 pub fn default_num_threads() -> usize {
-    #[cfg(target_os = "macos")]
-    if let Some(n) = macos_performance_cores() {
-        return n;
+    match hybrid_cores() {
+        Some(c) if cfg!(target_os = "macos") => c.performance,
+        _ => all_cores(),
     }
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
-/// Efficiency cores on Apple Silicon (0 elsewhere or when unknown).
+/// Default size of the decode pool: the performance cores of a hybrid CPU, otherwise
+/// the available parallelism reported by the OS.
+fn default_decode_threads() -> usize {
+    hybrid_cores().map_or_else(all_cores, |c| c.performance)
+}
+
+/// Efficiency cores of a hybrid CPU (0 elsewhere or when unknown).
 fn efficiency_cores() -> usize {
-    #[cfg(target_os = "macos")]
-    if let Some(p) = macos_performance_cores() {
-        return all_cores().saturating_sub(p);
-    }
-    0
+    hybrid_cores().map_or(0, |c| c.efficiency)
 }
 
 /// Hidden size from which decode uses efficiency cores too.
@@ -84,7 +164,7 @@ pub fn hint_model_width(hidden_size: usize) {
     if EXPLICIT.load(Ordering::Relaxed) || crate::pool::started() {
         return;
     }
-    let p = default_num_threads();
+    let p = default_decode_threads();
     let n = if hidden_size >= WIDE_MODEL_HIDDEN {
         p + efficiency_cores().min(p)
     } else {
@@ -99,10 +179,10 @@ pub fn all_cores() -> usize {
 }
 
 /// Threads of the low-latency decode pool: what [`init_thread_pool`] chose, else
-/// [`default_num_threads`].
+/// the performance cores of a hybrid CPU or, elsewhere, every logical processor.
 pub fn decode_threads() -> usize {
     match DECODE_THREADS.load(Ordering::Relaxed) {
-        0 => default_num_threads(),
+        0 => default_decode_threads(),
         n => n,
     }
 }
@@ -145,7 +225,7 @@ pub fn gemm_threads(macs: usize) -> usize {
 
 /// Configures the thread pools. Precedence for the global Rayon pool and the decode
 /// pool: `threads` argument, then the `RAYON_NUM_THREADS` environment variable, then
-/// [`default_num_threads`]. Without an explicit count, large GEMMs also use an all-core
+/// each pool's default ([`default_num_threads`], [`decode_threads`]). Without an explicit count, large GEMMs also use an all-core
 /// pool ([`run_large`]). Returns the Rayon thread count. Has no effect on a pool that
 /// already exists.
 pub fn init_thread_pool(threads: Option<usize>) -> usize {
@@ -154,10 +234,62 @@ pub fn init_thread_pool(threads: Option<usize>) -> usize {
         .filter(|&n| n > 0);
     EXPLICIT.store(explicit.is_some(), Ordering::Relaxed);
     let n = explicit.unwrap_or_else(default_num_threads);
-    DECODE_THREADS.store(n, Ordering::Relaxed);
+    DECODE_THREADS.store(explicit.unwrap_or_else(default_decode_threads), Ordering::Relaxed);
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .thread_name(|i| format!("rllm-cpu-{i}"))
         .build_global();
     rayon::current_num_threads()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(relationship: u32, size: usize, class: u8) -> Vec<u8> {
+        let mut r = vec![0xAAu8; size];
+        r[..4].copy_from_slice(&relationship.to_ne_bytes());
+        r[4..8].copy_from_slice(&(size as u32).to_ne_bytes());
+        r[9] = class;
+        r
+    }
+
+    #[test]
+    fn counts_cores_by_efficiency_class() {
+        // An i9-13900H: 6 performance and 8 efficiency cores.
+        let mut cpu: Vec<u8> = (0..14).flat_map(|i| record(0, 48, (i < 6) as u8)).collect();
+        let want = Some(HybridCores {
+            performance: 6,
+            efficiency: 8,
+        });
+        assert_eq!(count_core_records(&cpu), want);
+        // Records of another kind and of another size are stepped over.
+        cpu.splice(0..0, record(3, 80, 9));
+        assert_eq!(count_core_records(&cpu), want);
+    }
+
+    #[test]
+    fn uniform_or_malformed_core_lists_are_not_hybrid() {
+        let uniform: Vec<u8> = (0..8).flat_map(|_| record(0, 48, 0)).collect();
+        assert_eq!(count_core_records(&uniform), None);
+        assert_eq!(count_core_records(&[]), None);
+        // Truncated list, and a zero size that would never advance.
+        let two = [record(0, 48, 1), record(0, 48, 0)].concat();
+        assert_eq!(count_core_records(&two[..90]), None);
+        let mut stuck = two.clone();
+        stuck[4..8].fill(0);
+        assert_eq!(count_core_records(&stuck), None);
+    }
+
+    #[test]
+    fn detected_counts_fit_the_machine() {
+        if let Some(c) = hybrid_cores() {
+            eprintln!("{c:?}");
+            assert!(c.performance > 0 && c.efficiency > 0);
+            assert!(c.performance + c.efficiency <= all_cores());
+            assert_eq!(default_decode_threads(), c.performance);
+        } else {
+            assert_eq!(default_decode_threads(), all_cores());
+        }
+    }
 }
