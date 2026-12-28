@@ -85,7 +85,7 @@ Everything is in `crates/rllm-backend-cpu/src/`.
 | --- | --- |
 | `backend.rs` | `pack_weight` chooses each weight's layout at load. On x86 with AVX2, every block format becomes 8-row interleaved tiles (`DType::*x8`), Q5_0 as Q8_0. `linear` then picks the kernel path per batch size. |
 | `ops/tiles.rs` | Packing and unpacking of the 8-row tiles, and `linear` over them. |
-| `ops/x86.rs` | AVX2 / FMA / F16C kernels: the tile kernels (8 weight rows × up to 4 activation rows, broadcast 4-byte activation chunks), int8 dots, F16 weights, F16 KV attention, F32 dots, and the Q8 activation quantizer. The CPU detection (`has_avx2()`, `has_vnni()`, `has_avx_vnni()`, the 512-bit selection) and `tile_isa()`, which picks the tile kernels, live here. |
+| `ops/x86.rs` | AVX2 / FMA / F16C kernels: the tile kernels (8 weight rows × up to 4 activation rows, broadcast 4-byte activation chunks), int8 dots, F16 weights, F16 KV attention, F32 dots, and the Q8 and Q8_K activation quantizers. The CPU detection (`has_avx2()`, `has_vnni()`, `has_avx_vnni()`, the 512-bit selection) and `tile_isa()`, which picks the tile kernels, live here. |
 | `ops/x86_vnni.rs` | VNNI (`vpdpbusd`) tile kernels: 256-bit, with one body compiled for AVX-512VL and for AVX-VNNI (`*_vex`), and 512-bit `*_z` (weights permuted once at load). 512-bit is used only on AMD family ≥ 0x1A (Zen 5); it was slower on Zen 4 and Intel 6975P. |
 | `ops/qdot.rs` | Activation quantization (Q8 / Q8_K) and `linear_quantized` dispatch for the non-tiled formats. |
 | `ops/kdot.rs` | K-quant dot products (NEON and AVX2). |
@@ -103,7 +103,7 @@ Runtime switches (environment variables):
 
 ## 5. Open x86 items, most promising first
 
-1. **Activation quantization.** The Q8 quantizer (`quantize_q8_0` in `x86.rs`) is now AVX2 and about 6x faster, which roughly doubled SmolLM2 Q8_0 / Q4_0 prompts (see [BENCHMARKS](BENCHMARKS.md)). The K-quant one (`quantize_q8_k` in `kdot.rs`) is still scalar, at about 4 ns per value, and both run on one thread. The same treatment should help K-quant prompts. Native x86 tiles for Q5_K, Q4_1 and Q5_1 are done.
+1. **Activation quantization.** The Q8 quantizer (`quantize_q8_0` in `x86.rs`) is now AVX2 and about 6x faster, which roughly doubled SmolLM2 Q8_0 / Q4_0 prompts (see [BENCHMARKS](BENCHMARKS.md)). The K-quant one (`quantize_q8_k`) is AVX2 too: 5.7x faster, and 1B K-quant prompts gained 21–31%. Still open: both run on one thread. Native x86 tiles for Q5_K, Q4_1 and Q5_1 are done.
 2. **Thread count on hybrid and SMT CPUs: done for Intel hybrid CPUs on Windows** (decode +45% to +106% on an i9-13900H; see [BENCHMARKS](BENCHMARKS.md)). Still open: hybrid CPUs on Linux (`/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`), CPUs with SMT but one core type, which still decode on every logical processor, and the 1–5% that 1B prompts lost.
 3. **AVX-VNNI for client CPUs: kernels done** (`*_vex` in `x86_vnni.rs`; micro-benchmarks in [BENCHMARKS](BENCHMARKS.md)). On an i9-13900H they make 1B prompts 9–24% faster and leave decode unchanged. Still open: the single-row integer dots in `kdot.rs` / `qdot.rs` (used when a matrix has no tile layout), which are still AVX2.
 4. **Small models (SmolLM2-135M).** Prompts run at 0.61–1.08x of llama.cpp and decode at 0.69–1.02x. The matrices are small (576-wide), so threads idle at the synchronisation points (about 25% spin in `perf`). Options: fewer threads for small matrices, fusing more work per synchronisation, or larger tasks.

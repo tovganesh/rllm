@@ -49,6 +49,16 @@ pub struct Q8KActivations {
 /// Quantizes `x` (length a multiple of 256) like llama.cpp's `quantize_row_q8_K_ref`.
 pub fn quantize_q8_k(x: &[f32]) -> Q8KActivations {
     debug_assert_eq!(x.len() % QK_K, 0);
+    #[cfg(target_arch = "x86_64")]
+    if super::x86::has_avx2() {
+        // SAFETY: AVX2 checked above.
+        return unsafe { super::x86::quantize_q8_k(x) };
+    }
+    scalar_quantize_q8_k(x)
+}
+
+/// Portable reference implementation of [`quantize_q8_k`].
+fn scalar_quantize_q8_k(x: &[f32]) -> Q8KActivations {
     let nb = x.len() / QK_K;
     let mut d = Vec::with_capacity(nb);
     let mut qs = vec![0i8; x.len()];
@@ -673,6 +683,91 @@ mod tests {
                     .sum();
                 assert_eq!(a.bsums[b * 16 + s], want);
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_q8_k_quantizer_is_bit_identical() {
+        if !crate::ops::x86::has_avx2() {
+            eprintln!("skipping: no AVX2");
+            return;
+        }
+        let mut x = vec![0f32; QK_K];
+        // A largest magnitude of 127 makes the scale 1 or -1, so these are rounded as they are.
+        let halves: Vec<f32> = (0..127)
+            .flat_map(|i| {
+                let h = i as f32 + 0.5;
+                [
+                    h,
+                    -h,
+                    h.next_up(),
+                    -h.next_up(),
+                    h.next_down(),
+                    -h.next_down(),
+                    0.0,
+                    -0.0,
+                ]
+            })
+            .collect();
+        for (i, part) in halves.chunks(QK_K - 1).enumerate() {
+            let mut block = part.to_vec();
+            block.resize(QK_K - 1, 0.25);
+            block.insert(37 * i, if i % 2 == 0 { 127.0 } else { -127.0 });
+            x.extend(block);
+        }
+        // The largest magnitude at every position, then its negative later on: the first
+        // one gives the scale its sign.
+        for i in 0..QK_K {
+            let mut block = data(QK_K, i + 1);
+            let top = if i % 2 == 0 { 9.0 } else { -9.0 };
+            block[i] = top;
+            for later in [i + 1, i + 9, i + 100] {
+                if later < QK_K {
+                    block[later] = -top;
+                }
+            }
+            x.extend(block);
+        }
+        // One sign throughout, for the largest sums.
+        x.extend([3.0; QK_K]);
+        x.extend([-3.0; QK_K]);
+        let mut s = 1u32;
+        for i in 0..200 * QK_K {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let unit = (s >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
+            x.push(unit * [1.0, 1e-6, 3e4, 1e-30, 12.5][i / QK_K % 5]);
+        }
+        let want = scalar_quantize_q8_k(&x);
+        // SAFETY: AVX2 checked above.
+        let got = unsafe { crate::ops::x86::quantize_q8_k(&x) };
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.d), bits(&want.d));
+        assert_eq!(got.qs, want.qs);
+        assert_eq!(got.bsums, want.bsums);
+    }
+
+    /// `cargo test --release -p rllm-backend-cpu --lib q8_k_quantizer_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn q8_k_quantizer_bench() {
+        let x: Vec<f32> = (0..128 * 2048)
+            .map(|i| ((i * 7919) % 2001) as f32 / 300.0 - 3.3)
+            .collect();
+        type Quantizer = fn(&[f32]) -> Q8KActivations;
+        for (name, f) in [
+            ("portable", scalar_quantize_q8_k as Quantizer),
+            ("selected", quantize_q8_k),
+        ] {
+            let mut t: Vec<f64> = (0..301)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(f(&x));
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            println!("{name}: {:.0} us for 128 x 2048 (median)", t[150]);
         }
     }
 

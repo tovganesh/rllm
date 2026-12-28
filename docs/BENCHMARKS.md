@@ -401,6 +401,25 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**AVX2 activation quantizer for K-quants on x86_64**
+
+K-quant layers quantize their activations to Q8_K: blocks of 256 values with a scale and 16 partial sums. On x86 this was scalar and runs on one thread. It now uses AVX2: 128 × 2,048 values take 137 µs instead of 776 µs. The result is bit-identical, so perplexity is unchanged to the last digit (SmolLM2 and 1B Q4_K_M).
+
+i9-13900H, Windows 11, AVX-VNNI, default threads, `main` against this change in alternating order, medians in tokens/s:
+
+| model | prompt | paired change | rounds faster | decode (tg32) | paired change | rounds faster |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1B Q4_K_M | pp128: 239 → 315 | **+31%** | 8/8 | 45.8 → 48.2 | +7% | 7/8 |
+| 1B Q5_K_M | pp128: 217 → 262 | **+21%** | 8/8 | 39.5 → 41.0 | +4% | 6/8 |
+| SmolLM2 Q4_K_M | pp512: 733 → 816 | **+9%** | 10/10 | | | |
+| SmolLM2 Q5_K_M | pp512: 766 → 852 | **+12%** | 10/10 | | | |
+| 1B Q8_0 (not affected) | pp128: 285 → 286 | +0% | 3/6 | 36.8 → 35.9 | −1.5% | 1/6 |
+
+- **SmolLM2** gains less because only its `ffn_down` layers are K-quants. Its decode speed was too noisy to compare: the sign changed between two runs.
+- **1B Q8_0 decode** measured 1.4% slower in a second run too (1 of 8 rounds faster). Its quantizer is unchanged apart from two helper functions and is as fast as before in the micro-benchmark, so the cause is not known.
+- **Against llama.cpp** (default threads), 1B Q4_K_M prompts of 128 tokens run at about 0.77x (294 against 381 tokens/s, 5 alternating rounds).
+- **Tests:** the quantizer against the portable one on exact halves and their neighbours, the largest value at every position with its negative later in the block (the first one sets the sign of the scale), and one-sign blocks. Nine planted bugs each fail it.
+
 **Native Q4_1 / Q5_1 tiles and a faster activation quantizer on x86_64**
 
 Q4_1 and Q5_1 weights used to be requantized to Q8_0 tiles on x86. They now have their own 8-row layouts at their source size: `Q4_1x8` is `Q4_0x8` with the rows' offsets after their scales (20 bytes per 32 values against 34 for Q8_0), and `Q5_1x8` adds one 32-byte chunk of fifth bits (24 bytes).
