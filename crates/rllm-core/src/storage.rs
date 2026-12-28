@@ -1,5 +1,6 @@
 //! Physical storage buffers and device memory pointers.
 
+use crate::buffer_pool;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Result, RllmError};
@@ -25,7 +26,27 @@ pub const CPU_STORAGE_ALIGN: usize = 64;
 /// One cache-line sized, 64-byte aligned unit of backing memory.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
-struct AlignedChunk([u8; CPU_STORAGE_ALIGN]);
+pub(crate) struct AlignedChunk(pub(crate) [u8; CPU_STORAGE_ALIGN]);
+
+impl AlignedChunk {
+    pub(crate) const ZERO: Self = Self([0; CPU_STORAGE_ALIGN]);
+}
+
+/// Backing memory of a [`CpuStorage`].
+#[derive(Clone)]
+struct Buffer {
+    chunks: Vec<AlignedChunk>,
+    /// Goes back to the buffer pool when dropped.
+    reuse: bool,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.reuse {
+            buffer_pool::give(std::mem::take(&mut self.chunks));
+        }
+    }
+}
 
 /// Contiguous, 64-byte aligned host CPU memory buffer.
 ///
@@ -33,7 +54,7 @@ struct AlignedChunk([u8; CPU_STORAGE_ALIGN]);
 /// `&[f32]` (or any type with alignment <= 64) is always sound.
 #[derive(Clone)]
 pub struct CpuStorage {
-    data: Arc<Vec<AlignedChunk>>,
+    data: Arc<Buffer>,
     len: usize,
 }
 
@@ -44,12 +65,19 @@ impl std::fmt::Debug for CpuStorage {
 }
 
 impl CpuStorage {
-    /// Allocates an empty zeroed byte buffer of `size_in_bytes`.
+    /// Allocates a zeroed byte buffer of `size_in_bytes`.
+    ///
+    /// The memory may come from an earlier storage of similar size, and is kept for a
+    /// later one when the last clone of this storage is dropped.
     pub fn new(size_in_bytes: usize) -> Self {
         let chunks = size_in_bytes.div_ceil(CPU_STORAGE_ALIGN);
+        Self::from_chunks(buffer_pool::take_zeroed(chunks), size_in_bytes, true)
+    }
+
+    fn from_chunks(chunks: Vec<AlignedChunk>, len: usize, reuse: bool) -> Self {
         Self {
-            data: Arc::new(vec![AlignedChunk([0u8; CPU_STORAGE_ALIGN]); chunks]),
-            len: size_in_bytes,
+            data: Arc::new(Buffer { chunks, reuse }),
+            len,
         }
     }
 
@@ -65,8 +93,11 @@ impl CpuStorage {
     }
 
     /// Creates storage by copying an existing vector of bytes into aligned memory.
+    ///
+    /// Meant for model weights: the memory is freed, not kept for reuse, when dropped.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        let mut storage = Self::new(bytes.len());
+        let chunks = vec![AlignedChunk::ZERO; bytes.len().div_ceil(CPU_STORAGE_ALIGN)];
+        let mut storage = Self::from_chunks(chunks, bytes.len(), false);
         storage.as_mut_bytes().copy_from_slice(&bytes);
         storage
     }
@@ -84,13 +115,13 @@ impl CpuStorage {
     /// Read-only slice access to underlying raw bytes.
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: the chunk vector holds at least `len` initialised bytes.
-        unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const u8, self.len) }
+        unsafe { std::slice::from_raw_parts(self.data.chunks.as_ptr() as *const u8, self.len) }
     }
 
     /// Mutable slice access to underlying raw bytes (triggers copy-on-write if shared).
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
         let len = self.len;
-        let ptr = Arc::make_mut(&mut self.data).as_mut_ptr() as *mut u8;
+        let ptr = Arc::make_mut(&mut self.data).chunks.as_mut_ptr() as *mut u8;
         // SAFETY: the chunk vector holds at least `len` initialised bytes and we hold
         // a unique reference after `make_mut`.
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
@@ -106,7 +137,7 @@ impl CpuStorage {
         let len = self.len / std::mem::size_of::<T>();
         // SAFETY: the buffer start is 64-byte aligned (checked above to satisfy `T`),
         // and `len * size_of::<T>() <= self.len` initialised bytes are available.
-        unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const T, len) }
+        unsafe { std::slice::from_raw_parts(self.data.chunks.as_ptr() as *const T, len) }
     }
 
     /// Typed mutable slice cast.
@@ -117,7 +148,7 @@ impl CpuStorage {
     pub fn as_mut_slice<T: Copy>(&mut self) -> &mut [T] {
         assert!(std::mem::align_of::<T>() <= CPU_STORAGE_ALIGN);
         let len = self.len / std::mem::size_of::<T>();
-        let ptr = Arc::make_mut(&mut self.data).as_mut_ptr() as *mut T;
+        let ptr = Arc::make_mut(&mut self.data).chunks.as_mut_ptr() as *mut T;
         // SAFETY: as in `as_slice`, plus uniqueness from `make_mut`.
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
@@ -207,5 +238,41 @@ mod tests {
         let s = CpuStorage::from_bytes(vec![1, 2, 3]);
         assert_eq!(s.as_bytes(), &[1, 2, 3]);
         assert_eq!(s.as_bytes().as_ptr() as usize % CPU_STORAGE_ALIGN, 0);
+    }
+
+    #[test]
+    fn dropped_buffers_are_reused_zeroed_once_unshared() {
+        // A size no other test uses, since the pool is shared by the process.
+        let bytes = 7_654_321;
+        let mut a = CpuStorage::new(bytes);
+        a.as_mut_bytes().fill(0xAB);
+        let ptr = a.as_bytes().as_ptr();
+        let b = a.clone();
+        drop(a);
+        // Still in use through `b`: new storage must not share its memory.
+        let c = CpuStorage::new(bytes);
+        assert_ne!(c.as_bytes().as_ptr(), ptr);
+        assert!(b.as_bytes().iter().all(|&v| v == 0xAB));
+        drop(b);
+        let d = CpuStorage::new(bytes);
+        assert_eq!(d.as_bytes().as_ptr(), ptr);
+        assert!(d.as_bytes().iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn writing_to_a_shared_buffer_leaves_the_other_alone() {
+        let bytes = 100_000;
+        let mut a = CpuStorage::new(bytes);
+        a.as_mut_bytes().fill(1);
+        let b = a.clone();
+        a.as_mut_bytes().fill(2);
+        assert!(a.as_bytes().iter().all(|&v| v == 2));
+        assert!(b.as_bytes().iter().all(|&v| v == 1));
+    }
+
+    #[test]
+    fn weights_are_not_kept_for_reuse() {
+        assert!(!CpuStorage::from_bytes(vec![0; 200_000]).data.reuse);
+        assert!(CpuStorage::from_vec(&vec![0f32; 50_000]).data.reuse);
     }
 }
