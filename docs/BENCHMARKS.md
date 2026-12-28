@@ -401,6 +401,19 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**Windows power throttling**
+
+In its "best power efficiency" mode, Windows can slow down a program that has no foreground window: it runs at low clocks and on the efficiency cores. The same rllm build then switched between about 300 and 95 tokens/s on 1B Q4_K_M prompts, with nothing changed. rllm now opts its process out at startup (`SetProcessInformation`, `ProcessPowerThrottling`).
+
+i9-13900H, Windows 11, "best power efficiency", default threads. Both builds were started in the throttled state, in alternating order, 5 rounds, medians in tokens/s:
+
+| model | pp128 | | decode | |
+| --- | ---: | ---: | ---: | ---: |
+| 1B Q4_K_M | 80 → 316 | **3.9x** | 8.9 → 48.0 (tg32) | **5.4x** |
+| SmolLM2 Q8_0 | 355 → 1,388 | **3.9x** | 70 → 224 (tg64) | **3.2x** |
+
+When Windows does not throttle, nothing changes. Windows results from before this change may include throttled runs: the paired changes should hold, since the builds alternated, but the absolute speeds can be too low.
+
 **AVX2 activation quantizer for K-quants on x86_64**
 
 K-quant layers quantize their activations to Q8_K: blocks of 256 values with a scale and 16 partial sums. On x86 this was scalar and runs on one thread. It now uses AVX2: 128 × 2,048 values take 137 µs instead of 776 µs. The result is bit-identical, so perplexity is unchanged to the last digit (SmolLM2 and 1B Q4_K_M).
