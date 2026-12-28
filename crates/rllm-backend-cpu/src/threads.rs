@@ -223,12 +223,67 @@ pub fn gemm_threads(macs: usize) -> usize {
     .max(1)
 }
 
+/// `PROCESS_POWER_THROTTLING_STATE` of the Windows API.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PowerThrottling {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+#[cfg(windows)]
+impl PowerThrottling {
+    /// `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`.
+    const EXECUTION_SPEED: u32 = 1;
+
+    /// Always throttled (`true`) or never (`false`), instead of whenever Windows decides.
+    fn execution_speed(throttled: bool) -> Self {
+        Self {
+            version: 1,
+            control_mask: Self::EXECUTION_SPEED,
+            state_mask: if throttled { Self::EXECUTION_SPEED } else { 0 },
+        }
+    }
+
+    /// Applies the setting to this process; `false` if Windows refuses it.
+    fn apply(mut self) -> bool {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn SetProcessInformation(process: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
+        }
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        // SAFETY: the pseudo-handle of this process, and a struct of the declared size.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                (&mut self as *mut Self).cast(),
+                std::mem::size_of::<Self>() as u32,
+            ) != 0
+        }
+    }
+}
+
+/// Asks Windows not to slow this process down to save power. In the "best power
+/// efficiency" mode Windows runs programs without a foreground window at low clocks and
+/// on the efficiency cores: Llama-3.2-1B Q4_K_M on an i9-13900H dropped from 47 to 8
+/// tok/s. Does nothing elsewhere, or on versions of Windows without the setting.
+fn disable_power_throttling() {
+    #[cfg(windows)]
+    PowerThrottling::execution_speed(false).apply();
+}
+
 /// Configures the thread pools. Precedence for the global Rayon pool and the decode
 /// pool: `threads` argument, then the `RAYON_NUM_THREADS` environment variable, then
 /// each pool's default ([`default_num_threads`], [`decode_threads`]). Without an explicit count, large GEMMs also use an all-core
 /// pool ([`run_large`]). Returns the Rayon thread count. Has no effect on a pool that
-/// already exists.
+/// already exists. On Windows it also opts this process out of power throttling.
 pub fn init_thread_pool(threads: Option<usize>) -> usize {
+    disable_power_throttling();
     let explicit = threads
         .or_else(|| std::env::var("RAYON_NUM_THREADS").ok().and_then(|v| v.parse().ok()))
         .filter(|&n| n > 0);
@@ -279,6 +334,41 @@ mod tests {
         let mut stuck = two.clone();
         stuck[4..8].fill(0);
         assert_eq!(count_core_records(&stuck), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn init_opts_out_of_power_throttling() {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessInformation(process: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
+        }
+        let current = || {
+            let mut state = PowerThrottling {
+                version: 1,
+                ..Default::default()
+            };
+            let size = std::mem::size_of::<PowerThrottling>() as u32;
+            // SAFETY: this process's pseudo-handle and a writable struct of `size` bytes.
+            let ok = unsafe {
+                GetProcessInformation(
+                    GetCurrentProcess(),
+                    4,
+                    (&mut state as *mut PowerThrottling).cast(),
+                    size,
+                )
+            };
+            (ok != 0).then_some(state)
+        };
+        if !PowerThrottling::execution_speed(true).apply() || current().is_none() {
+            eprintln!("skipping: this Windows has no power throttling setting");
+            return;
+        }
+        assert_eq!(current(), Some(PowerThrottling::execution_speed(true)));
+        init_thread_pool(None);
+        assert_eq!(current(), Some(PowerThrottling::execution_speed(false)));
     }
 
     #[test]
