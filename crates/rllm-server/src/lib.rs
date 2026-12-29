@@ -354,7 +354,8 @@ mod tests {
             .clone()
             .oneshot(post_json(
                 "/v1/chat/completions",
-                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3}),
+                // Greedy: a sampled end token would stop the sequence before 3 tokens.
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "temperature": 0, "max_tokens": 3}),
             ))
             .await
             .unwrap();
