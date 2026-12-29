@@ -416,6 +416,7 @@ i9-13900H, Windows 11, default threads, `main` against this change in alternatin
 | SmolLM2 Q4_K_M | pp512: 946 → 1,260 | **+35%** | 6/6 |
 
 - **Decode** of the 1B model is unchanged within the noise: its outputs are mostly below 64 KB. SmolLM2 decode measured 5–6% faster, in noisy runs.
+- **Linux** gains nothing measurable: on a GitHub runner (Intel Xeon 6975P, 3 rounds) pp128 changed by −0.6% to +1.7% (1B Q4_K_M, 1B Q4_0, SmolLM2 Q8_0). SmolLM2 Q8_0 decode measured −4.1% there, 1B decode −0.4% and +0.3%.
 - **Perplexity** is identical to the last digit (SmolLM2 Q8_0, Q4_K_M, F16), and peak memory is unchanged (1B Q4_K_M and SmolLM2 Q8_0, pp512).
 
 Against llama.cpp b12359 on the same quiet machine, both with default threads, 6 alternating rounds, medians in tokens/s:

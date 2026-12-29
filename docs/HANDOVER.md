@@ -115,7 +115,6 @@ Runtime switches (environment variables):
 
 - **GitHub's x86 runners differ.** Their CPUs vary between runs (AMD EPYC 7763 / 9V74, Intel Xeon 6973P / 6975P). Compare only within one run: CI's A/B step builds `main` on the same VM for this reason. Some runners hide AVX-512.
 - **Windows throttles background programs** in its "best power efficiency" mode, by 3–5x. rllm opts out at startup, but builds from before that change do not, so a comparison against one can be wrong. If an old build is suddenly 3x slower, this is why.
-- **A flaky test:** `test_metrics_endpoint_reports_activity` (`rllm-server`) fails about 1 run in 200. It samples from a tiny random model at the default temperature and sometimes draws the end token early.
 - **Rosetta on a Mac has no AVX2**, so it can't verify the x86 kernels. On the Windows machine you can finally run them locally.
 - **Accelerate is part of every macOS number.** Batched F32 work there uses Accelerate (the Apple matrix units), so macOS prompt numbers do not transfer to x86. Without a vendor BLAS, the integer kernels handle all batch sizes for quantized and F16 weights.
 - **Perplexity shifts of about 0.1–0.2%** can come from activation rounding flips (a 1e-7 output change moves short-context perplexity). Use bit-identical results as the standard for exact-arithmetic refactors.
