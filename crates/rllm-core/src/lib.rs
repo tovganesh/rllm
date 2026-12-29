@@ -11,6 +11,7 @@
 //! - [`Backend`]: Hardware compute interface defining fundamental operations (GEMM, RMSNorm, RoPE, PagedAttention).
 
 pub mod backend;
+mod buffer_pool;
 pub mod device;
 pub mod dtype;
 pub mod error;

@@ -401,6 +401,32 @@ Before PR #28, 1B Q4_0 was at 0.79x with 4 sequences (247 tok/s): a 4-row step c
 - Metal prompt processing on Llama-3.2-1B, 0.94–0.97x (128–512 tokens); SmolLM2 is ahead in every format (1.01–1.10x). The GEMMs run at 3.2–3.5 TFLOPS (~85% of the 3.9 TFLOPS half-precision `simdgroup_matrix` peak) and take ~94% of the time; llama.cpp's classic GEMM, rebuilt in our benchmark, measures the same. See "Metal prefill GEMM and fused SwiGLU" below.
 - CPU prompt processing on 1B Q8_0 at 128 tokens, 0.85x (Accelerate GEMM efficiency at small M; Q4_0 uses i8mm there, 0.93x).
 
+**Reusing tensor memory**
+
+Each step of a forward pass allocates its output and frees it a step later. For large buffers, the system returned the memory each time and mapped fresh pages for the next step. `CpuStorage` now keeps freed buffers of 64 KB to 32 MB, 128 MB at most in total, and hands them out again zeroed (`rllm-core/src/buffer_pool.rs`). Model weights are not kept.
+
+i9-13900H, Windows 11, default threads, `main` against this change in alternating order, 6 rounds, medians in tokens/s:
+
+| model | prompt | paired change | rounds faster |
+| --- | ---: | ---: | ---: |
+| 1B Q4_K_M | pp128: 330 → 420 | **+26%** | 6/6 |
+| 1B Q4_K_M | pp512: 274 → 343 | **+25%** | 6/6 |
+| 1B Q8_0 | pp128: 285 → 337 | **+17%** | 6/6 |
+| SmolLM2 Q8_0 | pp512: 951 → 1,536 | **+59%** | 6/6 |
+| SmolLM2 Q4_K_M | pp512: 946 → 1,260 | **+35%** | 6/6 |
+
+- **Decode** of the 1B model is unchanged within the noise: its outputs are mostly below 64 KB. SmolLM2 decode measured 5–6% faster, in noisy runs.
+- **Linux** gains nothing measurable: on a GitHub runner (Intel Xeon 6975P, 3 rounds) pp128 changed by −0.6% to +1.7% (1B Q4_K_M, 1B Q4_0, SmolLM2 Q8_0). SmolLM2 Q8_0 decode measured −4.1% there, 1B decode −0.4% and +0.3%.
+- **Perplexity** is identical to the last digit (SmolLM2 Q8_0, Q4_K_M, F16), and peak memory is unchanged (1B Q4_K_M and SmolLM2 Q8_0, pp512).
+
+Against llama.cpp b12359 on the same quiet machine, both with default threads, 6 alternating rounds, medians in tokens/s:
+
+| model | pp128: rllm | llama.cpp | ratio | tg32: rllm | llama.cpp | ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1B Q4_K_M | 419 | 345 | **1.21x** | 52.6 | 51.7 | 1.02x |
+| 1B Q8_0 | 371 | 155 | **2.41x** | 38.9 | 38.5 | 1.01x |
+| SmolLM2 Q8_0 | 1,226 (809–1,534) | 1,141 | 1.08x | 238 | 238 | 1.01x |
+
 **Windows power throttling**
 
 In its "best power efficiency" mode, Windows can slow down a program that has no foreground window: it runs at low clocks and on the efficiency cores. The same rllm build then switched between about 300 and 95 tokens/s on 1B Q4_K_M prompts, with nothing changed. rllm now opts its process out at startup (`SetProcessInformation`, `ProcessPowerThrottling`).
