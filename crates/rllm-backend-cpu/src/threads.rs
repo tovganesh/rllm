@@ -14,11 +14,15 @@
 //! ones stay on the performance cores (all cores made SmolLM2-135M 128-token prompts
 //! 35% slower).
 //!
-//! Intel hybrid CPUs on Windows size only the decode pool this way; the Rayon pool keeps
+//! Intel hybrid CPUs (on Windows and Linux) size only the decode pool this way; the Rayon pool keeps
 //! every logical processor. Decode with all 20 threads of an i9-13900H (6+8 cores) was
 //! the slowest setting measured, because every step waits for each worker and some share
 //! a core or are preempted. Prompts are balanced by work stealing, and a Rayon pool of
 //! the 6 performance cores made Llama-3.2-1B Q4_K_M prompts 8% slower.
+//!
+//! CPUs whose cores are all alike decode on every logical processor, SMT siblings
+//! included: pinned to those 6 performance cores, one thread per core decoded
+//! Llama-3.2-1B Q4_K_M 9% slower than two.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -40,7 +44,7 @@ struct HybridCores {
 }
 
 /// Core counts of a hybrid CPU (Apple Silicon, or Intel 12th gen and later on
-/// Windows). `None` when all cores are alike or the OS does not say.
+/// Windows and Linux). `None` when all cores are alike or the OS does not say.
 fn hybrid_cores() -> Option<HybridCores> {
     static CORES: OnceLock<Option<HybridCores>> = OnceLock::new();
     *CORES.get_or_init(detect_hybrid_cores)
@@ -97,9 +101,56 @@ fn detect_hybrid_cores() -> Option<HybridCores> {
     count_core_records(bytes.get(..len as usize)?)
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+fn detect_hybrid_cores() -> Option<HybridCores> {
+    count_sysfs_cores(std::path::Path::new("/sys/devices"), all_cores())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn detect_hybrid_cores() -> Option<HybridCores> {
     None
+}
+
+/// Counts the cores of an Intel hybrid CPU from `/sys/devices` (`root`). Linux registers
+/// one performance counter unit per core type there, `cpu_core` and `cpu_atom`, only on
+/// hybrid CPUs; each lists its logical processors in `cpus`.
+///
+/// `allowed` is how many logical processors this process may use. Under `taskset` or a
+/// container's CPU limit that is fewer than the machine has, while `/sys` still shows
+/// them all: which cores we get is then unknown, so the answer is `None`.
+#[cfg(any(target_os = "linux", test))]
+fn count_sysfs_cores(root: &std::path::Path, allowed: usize) -> Option<HybridCores> {
+    // The SMT siblings of each online processor; processors of one core list the same ones.
+    let siblings = |unit: &str| -> Option<Vec<String>> {
+        let cpus = parse_cpu_list(&std::fs::read_to_string(root.join(unit).join("cpus")).ok()?)?;
+        let list = |cpu| root.join(format!("system/cpu/cpu{cpu}/topology/thread_siblings_list"));
+        Some(
+            cpus.into_iter()
+                .filter_map(|cpu| std::fs::read_to_string(list(cpu)).ok())
+                .collect(),
+        )
+    };
+    let (performance, efficiency) = (siblings("cpu_core")?, siblings("cpu_atom")?);
+    if allowed < performance.len() + efficiency.len() {
+        return None;
+    }
+    let cores = |s: Vec<String>| s.into_iter().collect::<std::collections::HashSet<_>>().len();
+    let (performance, efficiency) = (cores(performance), cores(efficiency));
+    (performance > 0 && efficiency > 0).then_some(HybridCores {
+        performance,
+        efficiency,
+    })
+}
+
+/// Parses the kernel's CPU list format, e.g. `0-11,14`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.trim().split(',').filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        cpus.extend(first.parse::<usize>().ok()?..=last.parse().ok()?);
+    }
+    Some(cpus)
 }
 
 /// `RelationProcessorCore`: one record per physical core.
@@ -334,6 +385,77 @@ mod tests {
         let mut stuck = two.clone();
         stuck[4..8].fill(0);
         assert_eq!(count_core_records(&stuck), None);
+    }
+
+    /// A `/sys/devices` tree in a temporary directory, removed on drop.
+    struct Sysfs(std::path::PathBuf);
+
+    impl Sysfs {
+        /// `siblings[cpu]` is the `thread_siblings_list` of that processor.
+        fn new(name: &str, units: &[(&str, &str)], siblings: &[String]) -> Self {
+            let root = std::env::temp_dir().join(format!("rllm-sysfs-{}-{name}", std::process::id()));
+            let write = |path: String, text: &str| {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, format!("{text}\n")).unwrap();
+            };
+            for (unit, cpus) in units {
+                write(format!("{unit}/cpus"), cpus);
+            }
+            for (cpu, list) in siblings.iter().enumerate() {
+                write(format!("system/cpu/cpu{cpu}/topology/thread_siblings_list"), list);
+            }
+            Self(root)
+        }
+    }
+
+    impl Drop for Sysfs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An i9-13900H: processors 0-11 are 6 cores with SMT, 12-19 are 8 without.
+    fn i9_siblings() -> Vec<String> {
+        let smt = |c: usize| format!("{}-{}", c / 2 * 2, c / 2 * 2 + 1);
+        (0..20).map(|c| if c < 12 { smt(c) } else { c.to_string() }).collect()
+    }
+
+    #[test]
+    fn counts_linux_hybrid_cores() {
+        let units = [("cpu_core", "0-11"), ("cpu_atom", "12-19")];
+        let sys = Sysfs::new("i9", &units, &i9_siblings());
+        let want = Some(HybridCores {
+            performance: 6,
+            efficiency: 8,
+        });
+        assert_eq!(count_sysfs_cores(&sys.0, 20), want);
+        // A container or `taskset` that allows fewer processors than the machine has.
+        assert_eq!(count_sysfs_cores(&sys.0, 19), None);
+        // The last four processors are offline: listed, but without a topology.
+        let sys = Sysfs::new("offline", &units, &i9_siblings()[..16]);
+        let want = Some(HybridCores {
+            performance: 6,
+            efficiency: 4,
+        });
+        assert_eq!(count_sysfs_cores(&sys.0, 16), want);
+    }
+
+    #[test]
+    fn linux_without_both_core_types_is_not_hybrid() {
+        let uniform = Sysfs::new("uniform", &[("cpu", "0-19")], &i9_siblings());
+        assert_eq!(count_sysfs_cores(&uniform.0, 20), None);
+        let only_p = Sysfs::new("only-p", &[("cpu_core", "0-11")], &i9_siblings());
+        assert_eq!(count_sysfs_cores(&only_p.0, 20), None);
+        let no_e = Sysfs::new("no-e", &[("cpu_core", "0-19"), ("cpu_atom", "")], &i9_siblings());
+        assert_eq!(count_sysfs_cores(&no_e.0, 20), None);
+    }
+
+    #[test]
+    fn parses_cpu_lists() {
+        assert_eq!(parse_cpu_list("0-2,5,8-9\n"), Some(vec![0, 1, 2, 5, 8, 9]));
+        assert_eq!(parse_cpu_list("\n"), Some(vec![]));
+        assert_eq!(parse_cpu_list("0-x"), None);
     }
 
     #[cfg(windows)]

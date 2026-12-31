@@ -524,6 +524,20 @@ Decode is faster in every round on every model. 1B prompts are 1–5% slower in 
 
 - **Tried and dropped:** sizing the Rayon pool to the P-cores as well, as on Apple Silicon. It made 1B Q4_K_M prompts 8% slower (14 paired rounds).
 - **Other counts:** in a sweep on SmolLM2, 8–14 decode threads were 6–17% faster than the new default on a quieter machine, but fell to 13–21 tok/s against 55–66 when the machine was busy.
+- **Linux:** the same sizing now applies there, with the core types read from `/sys/devices/cpu_core` and `/sys/devices/cpu_atom`. It has not been measured on Linux on a hybrid CPU: the bench runners are not hybrid, and WSL shows its processors as identical cores. In a container or under `taskset` with fewer processors than the machine has, decode still uses all of the allowed ones.
+
+**One thread per core or two on CPUs with SMT**
+
+CPUs with one core type decode on every logical processor, SMT siblings included. To check that choice, rllm was pinned to the 6 P-cores of the i9-13900H (12 logical processors) and run with 6, 8 and 12 threads. Tokens/s, medians of 4 interleaved rounds:
+
+| model | test | 6 threads | 8 threads | 12 threads |
+| --- | --- | ---: | ---: | ---: |
+| 1B Q4_K_M | pp128 | 243 | 305 | 320 |
+| 1B Q4_K_M | tg48 | 42.5 | 43.4 | 46.4 |
+| SmolLM2 Q8_0 | pp128 | 1,087 | 1,081 | 992 |
+| SmolLM2 Q8_0 | tg48 | 180 | 205 | 199 |
+
+One thread per core is slower for 1B prompts (−24%) and decode (−9%). The SmolLM2 differences are within the spread of its rounds (decode 155–207 tok/s with 6 threads, 120–215 with 12). The default stays at every logical processor.
 
 Against llama.cpp (tag b12359), each at its own default (llama.cpp: 14 threads), 2 repetitions:
 
